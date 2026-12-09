@@ -420,8 +420,9 @@ pub const HaiClient = struct {
     /// Send a request to HAI Chat Completions API (non-streaming)
     /// Send a non-streaming request to HAI.
     /// Dispatches URL by request type at comptime:
-    ///   - OpenAIChat.Request    → chat_completions_path, returns OpenAIChat.Response
-    ///   - Anthropic.Request → messages_path,          returns Anthropic.Response
+    ///   - OpenAIChat.Request     → chat_completions_path, returns OpenAIChat.Response
+    ///   - Anthropic.Request      → messages_path,         returns Anthropic.Response
+    ///   - Google.Request         → gemini_path (with {model} substituted), returns Google.Response
     pub fn sendRequest(self: *HaiClient, request: anytype) !http_client.Result(ResponseType(@TypeOf(request)), ErrorType(@TypeOf(request))) {
         const Req = @TypeOf(request);
         const Resp = ResponseType(Req);
@@ -433,8 +434,14 @@ pub const HaiClient = struct {
         const access_token = try self.getAccessToken();
         defer self.allocator.free(access_token);
 
-        var url_buffer: [512]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, path });
+        var path_buffer: [1024]u8 = undefined;
+        const resolved_path = if (Req == Google.Request)
+            try resolveGeminiPath(path, request.model, &path_buffer)
+        else
+            path;
+
+        var url_buffer: [1024]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, resolved_path });
         log.debug("[HAI] [SYNC] " ++ label ++ " - URL: {s}", .{url});
 
         var auth_buffer: [4096]u8 = undefined;
@@ -462,8 +469,14 @@ pub const HaiClient = struct {
         const access_token = try self.getAccessToken();
         defer self.allocator.free(access_token);
 
-        var url_buffer: [512]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, path });
+        var path_buffer: [1024]u8 = undefined;
+        const resolved_path = if (Req == Google.Request)
+            try resolveGeminiPath(path, request.model, &path_buffer)
+        else
+            path;
+
+        var url_buffer: [1024]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, resolved_path });
         log.debug("[HAI] [STREAM] " ++ label ++ " - URL: {s}", .{url});
 
         var auth_buffer: [4096]u8 = undefined;
@@ -522,5 +535,28 @@ pub const HaiClient = struct {
         if (Req == Anthropic.Request) return "sendRequest(Anthropic)";
         if (Req == Google.Request) return "sendRequest(Gemini)";
         @compileError("HaiClient: unsupported request type");
+    }
+
+    /// Substitute `{model}` placeholder in a Gemini path template with the
+    /// actual model ID. Writes the result into `buf` and returns the slice.
+    ///
+    /// Example:
+    ///   template = "/v1beta/models/{model}:generateContent"
+    ///   model    = "gemini-2.5-pro"
+    ///   result   = "/v1beta/models/gemini-2.5-pro:generateContent"
+    ///
+    /// If the template contains no `{model}` placeholder it is returned as-is
+    /// (copied into `buf`), so a plain path like `/v1/completions` still works.
+    fn resolveGeminiPath(template: []const u8, model: []const u8, buf: []u8) ![]u8 {
+        const placeholder = "{model}";
+        const idx = std.mem.indexOf(u8, template, placeholder) orelse {
+            // No placeholder — copy template verbatim and return it.
+            if (template.len > buf.len) return error.NoSpaceLeft;
+            @memcpy(buf[0..template.len], template);
+            return buf[0..template.len];
+        };
+        const before = template[0..idx];
+        const after = template[idx + placeholder.len ..];
+        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ before, model, after });
     }
 };
