@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Synchronization primitives for zig-zag.
 //!
-//! Replaces the removed `std.Thread.Mutex`, `std.Thread.RwLock`, and
+//! Replaces the removed `std.Thread.Mutex`, `std.Io.RwLock`, and
 //! `std.Thread.Condition` from Zig 0.16 using libc pthread APIs.
 //! These do NOT require an `io: std.Io` parameter (unlike `std.Io.Mutex`).
 
@@ -27,7 +27,7 @@ pub const Mutex = struct {
 };
 
 /// A readers-writer lock wrapping pthread_rwlock_t.
-/// Drop-in replacement for the old std.Thread.RwLock.
+/// Drop-in replacement for the old std.Io.RwLock.
 pub const RwLock = struct {
     inner: c.pthread_rwlock_t = .{},
 
