@@ -436,7 +436,7 @@ pub const HaiClient = struct {
 
         var path_buffer: [1024]u8 = undefined;
         const resolved_path = if (Req == Google.Request)
-            try resolveGeminiPath(path, request.model, &path_buffer)
+            try resolveGeminiPath(path, request.model, false, &path_buffer)
         else
             path;
 
@@ -471,7 +471,7 @@ pub const HaiClient = struct {
 
         var path_buffer: [1024]u8 = undefined;
         const resolved_path = if (Req == Google.Request)
-            try resolveGeminiPath(path, request.model, &path_buffer)
+            try resolveGeminiPath(path, request.model, true, &path_buffer)
         else
             path;
 
@@ -537,26 +537,41 @@ pub const HaiClient = struct {
         @compileError("HaiClient: unsupported request type");
     }
 
-    /// Substitute `{model}` placeholder in a Gemini path template with the
-    /// actual model ID. Writes the result into `buf` and returns the slice.
+    /// Build the Gemini request path: `{base}/{model}:{mode}`.
+    ///
+    /// `base` is the configured `gemini_path` (e.g. "/gemini/v1beta/models");
+    /// a trailing '/' is tolerated. The mode depends on the call:
+    ///   - non-streaming → `generateContent`
+    ///   - streaming     → `streamGenerateContent?alt=sse`
     ///
     /// Example:
-    ///   template = "/v1beta/models/{model}:generateContent"
-    ///   model    = "gemini-2.5-pro"
-    ///   result   = "/v1beta/models/gemini-2.5-pro:generateContent"
-    ///
-    /// If the template contains no `{model}` placeholder it is returned as-is
-    /// (copied into `buf`), so a plain path like `/v1/completions` still works.
-    fn resolveGeminiPath(template: []const u8, model: []const u8, buf: []u8) ![]u8 {
-        const placeholder = "{model}";
-        const idx = std.mem.indexOf(u8, template, placeholder) orelse {
-            // No placeholder — copy template verbatim and return it.
-            if (template.len > buf.len) return error.NoSpaceLeft;
-            @memcpy(buf[0..template.len], template);
-            return buf[0..template.len];
-        };
-        const before = template[0..idx];
-        const after = template[idx + placeholder.len ..];
-        return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ before, model, after });
+    ///   base   = "/gemini/v1beta/models", model = "gemini-4-carbon", streaming = true
+    ///   result = "/gemini/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+    fn resolveGeminiPath(base: []const u8, model: []const u8, streaming: bool, buf: []u8) ![]u8 {
+        const trimmed = std.mem.trimEnd(u8, base, "/");
+        const mode = if (streaming) "streamGenerateContent?alt=sse" else "generateContent";
+        return std.fmt.bufPrint(buf, "{s}/{s}:{s}", .{ trimmed, model, mode });
     }
 };
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "resolveGeminiPath: non-streaming uses generateContent" {
+    var buf: [256]u8 = undefined;
+    const path = try HaiClient.resolveGeminiPath("/gemini/v1beta/models", "gemini-4-carbon", false, &buf);
+    try std.testing.expectEqualStrings("/gemini/v1beta/models/gemini-4-carbon:generateContent", path);
+}
+
+test "resolveGeminiPath: streaming uses streamGenerateContent with alt=sse" {
+    var buf: [256]u8 = undefined;
+    const path = try HaiClient.resolveGeminiPath("/gemini/v1beta/models", "gemini-4-carbon", true, &buf);
+    try std.testing.expectEqualStrings("/gemini/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse", path);
+}
+
+test "resolveGeminiPath: trailing slash in base is tolerated" {
+    var buf: [256]u8 = undefined;
+    const path = try HaiClient.resolveGeminiPath("/gemini/v1beta/models/", "gemini-4-carbon", false, &buf);
+    try std.testing.expectEqualStrings("/gemini/v1beta/models/gemini-4-carbon:generateContent", path);
+}
