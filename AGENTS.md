@@ -225,7 +225,10 @@ zig build exec:dbg     # Build debug executable
 zig build exec:rls     # Build release executable (smallest size)
 zig build lib:dbg      # Build debug shared library (for macOS app)
 zig build lib:rls      # Build release shared library
-zig build test         # Run integration tests
+zig build test         # Core-filesystem guard + unit tests + integration tests
+zig build test-unit    # Unit tests only (core + wrapper)
+zig build test-integration  # Integration tests only
+zig build check-core-fs     # Fail if src/core touches the filesystem
 ```
 
 ---
@@ -423,6 +426,31 @@ zig build test
 
 ---
 
+## Core vs. wrapper: how core talks to the outside
+
+**Core (`src/core/`) never talks to the environment itself.** No files, paths, environment
+variables, processes (curl, browser), OS statistics or listeners. It calls interfaces the consumer
+registers (details and contracts in `docs/embedding.md`):
+
+| Domain | Core hook | Wrapper implementation |
+|--------|-----------|------------------------|
+| Smart-routing position | `smart_routing.Store` / `setStore` | `src/config.zig` — patches `current_model` into `config.json` |
+| Metrics | `metrics.Store` / `setStore` | `src/metrics.zig` — `metrics.json` |
+| Copilot OAuth token | `copilot_store.TokenStore` / `setTokenStore` | `src/copilot.zig` — `apps.json` |
+| Process stats | `metrics.ProcessStatsSource` / `setProcessStatsSource` | `src/process_stats.zig` |
+| HTTP for TLS-constrained endpoints | `transport.Transport` / `setTransport` | `src/curl.zig` — runs `curl` |
+| Interactive login step | `auth.authorizer.Authorizer` / `setAuthorizer` | `src/auth_callback.zig` — browser + local redirect listener |
+
+- Everything about the `config.json` file (path, load, raw read/write, routing patch) lives in `src/config.zig`; file helpers in `src/fs.zig`; environment access in `src/env.zig`.
+- `main.zig` and `lib.zig` register all hooks at startup (`installRoutingStore()`, `metrics_file.install()`, `copilot_file.install()`, `curl_transport.install()`, `auth_callback.install()`, `process_stats.install()`). A new wrapper entry point must do the same, otherwise state is not persisted / HAI login and stats do not work.
+- HAI login: core builds PKCE/state/URL and verifies `state` + exchanges the code; the authorizer only returns `code` + `state`.
+- `scripts/check-core-fs.sh` enforces the rule with no exemptions (run by `zig build test` / `just check-core-fs`); `src/no_file_access_test.zig` verifies it at runtime.
+- Need something new from the environment (or something new to persist)? Add an interface in the owning core module and implement it in the wrapper — never add OS access to core.
+- Configuration is read through leases (`config.acquire()` … `lease.release()`), never a bare pointer: `POST /v1/config/data` parses the body (`config.stage`), writes the file, then `commit()`s, so providers/cost controls/rates apply without a restart. Server, logging and statistics sections still need a restart. Details in `docs/embedding.md`.
+- Kept in core on purpose: `time`, `sync`, `net`, `log` default sink, the provider HTTP client.
+
+---
+
 ## Performance Targets
 
 | Metric | Value |
@@ -459,7 +487,7 @@ When working on new features or bug fixes, follow this collaborative workflow:
 - Address all feedback
 - Finalize code only after approval
 
-### 5. Run Integration Tests
+### 5. Run Tests
 ```bash
 zig build test
 ```

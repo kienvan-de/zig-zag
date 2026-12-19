@@ -29,10 +29,12 @@ pub const ConfigError = error{
     OutOfMemory,
 };
 
-/// Curl client errors (curl.zig)
-pub const CurlError = error{
-    ToolNotFound,
-    CurlFailed,
+/// Transport errors (transport.zig) — HTTP performed by a consumer-supplied transport
+pub const TransportError = error{
+    /// No transport is registered.
+    TransportNotConfigured,
+    /// The registered transport reported a failure (details are logged).
+    TransportFailed,
     OutOfMemory,
 };
 
@@ -56,16 +58,6 @@ pub const DeviceFlowError = error{
     DeviceCodeExpired,
     DeviceFlowDenied,
     InvalidDeviceCodeResponse,
-};
-
-/// Callback server errors for browser auth (auth/callback_server.zig)
-pub const CallbackError = error{
-    Timeout,
-    StateMismatch,
-    MissingCode,
-    MissingState,
-    ListenerError,
-    BrowserOpenFailed,
 };
 
 /// Model string parsing errors (utils.zig)

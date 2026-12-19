@@ -209,7 +209,7 @@ pub fn enforceBudget(config: *const config_mod.Config) BudgetError!void {
 /// Returns `false` for async-auth providers (Copilot device flow) or on failure.
 pub fn tryAutoReauth(allocator: std.mem.Allocator, provider_name: []const u8) bool {
     log.info("[AUTH] Attempting auto-reauth for provider '{s}'...", .{provider_name});
-    const result = config_mod.initiateAuth(allocator, provider_name, .{});
+    const result = config_mod.initiateAuth(allocator, provider_name);
     return switch (result) {
         .authenticated => true,
         .device_flow => false,
@@ -426,3 +426,71 @@ pub fn serializeAllCosts(allocator: std.mem.Allocator) ![]u8 {
 }
 
 const testing = std.testing;
+
+// ============================================================================
+// Tests — budget enforcement with usage restored by an embedder
+// ============================================================================
+
+const budget_config =
+    \\{"providers":{},"cost_controls":{"enabled":true,"budget":100.0,"days_duration":30}}
+;
+
+fn resetBudgetGlobals() void {
+    metrics.setStore(null);
+    metrics.setPeriodStart(0);
+}
+
+test "restored period_start keeps replayed usage through enforceBudget" {
+    resetBudgetGlobals();
+    defer resetBudgetGlobals();
+    var cfg = try @import("test_support.zig").parseConfig(testing.allocator, budget_config);
+    defer cfg.deinit();
+
+    metrics.initUsageMap(testing.allocator);
+    defer metrics.deinitUsageMap();
+
+    // Embedder restores its own persisted usage...
+    metrics.recordUsage("openai", "gpt-4o", 1000, 0, 0, 500);
+    // ...and the period it was recorded in (started a day ago).
+    metrics.setPeriodStart(time.timestamp() - 86400);
+
+    try enforceBudget(&cfg);
+
+    const usage = metrics.getModelUsage("openai", "gpt-4o").?;
+    try testing.expectEqual(@as(u64, 1000), usage.input);
+    try testing.expectEqual(@as(u64, 500), usage.output);
+}
+
+test "without setPeriodStart the replayed usage is zeroed by the first enforceBudget" {
+    resetBudgetGlobals();
+    defer resetBudgetGlobals();
+    var cfg = try @import("test_support.zig").parseConfig(testing.allocator, budget_config);
+    defer cfg.deinit();
+
+    metrics.initUsageMap(testing.allocator);
+    defer metrics.deinitUsageMap();
+
+    metrics.recordUsage("openai", "gpt-4o", 1000, 0, 0, 500);
+    // period_start == 0 ("never initialised") -> the period is anchored now and counters reset.
+    try enforceBudget(&cfg);
+
+    const usage = metrics.getModelUsage("openai", "gpt-4o").?;
+    try testing.expectEqual(@as(u64, 0), usage.input);
+    try testing.expect(metrics.getPeriodStart() != 0);
+}
+
+test "an expired restored period still resets, as designed" {
+    resetBudgetGlobals();
+    defer resetBudgetGlobals();
+    var cfg = try @import("test_support.zig").parseConfig(testing.allocator, budget_config);
+    defer cfg.deinit();
+
+    metrics.initUsageMap(testing.allocator);
+    defer metrics.deinitUsageMap();
+
+    metrics.recordUsage("openai", "gpt-4o", 1000, 0, 0, 500);
+    metrics.setPeriodStart(time.timestamp() - 31 * 86400);
+
+    try enforceBudget(&cfg);
+    try testing.expectEqual(@as(u64, 0), metrics.getModelUsage("openai", "gpt-4o").?.input);
+}

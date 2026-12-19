@@ -33,8 +33,8 @@ const smart_routing = core.smart_routing;
 const pricing = core.pricing;
 const log = core.log;
 
+const app_config = @import("../config.zig");
 const http = @import("../http.zig");
-const templates = @import("../templates/mod.zig");
 const tools = @import("tools.zig");
 
 // ============================================================================
@@ -98,7 +98,7 @@ pub fn handle(
 // ============================================================================
 
 fn handleGet(allocator: std.mem.Allocator, connection: net.Connection) !void {
-    const raw = config_mod.readRaw(allocator) catch |err| {
+    const raw = app_config.readRaw(allocator) catch |err| {
         log.err("Config read failed: {}", .{err});
         return http.sendInternalError(connection);
     };
@@ -107,28 +107,37 @@ fn handleGet(allocator: std.mem.Allocator, connection: net.Connection) !void {
 }
 
 fn handlePost(allocator: std.mem.Allocator, connection: net.Connection, body: []const u8) !void {
-    config_mod.writeRaw(allocator, body) catch |err| {
-        log.err("Config write failed: {}", .{err});
-        const msg = if (err == error.InvalidConfigFormat)
+    // Parse the document into a configuration generation first: an unusable config
+    // (not JSON, no "providers") is rejected before anything is written to disk.
+    const staged = config_mod.stage(body) catch |err| {
+        log.err("Config rejected: {}", .{err});
+        const msg = if (err == error.InvalidJson)
             "Invalid JSON"
         else
-            "Failed to write config";
+            "Invalid configuration";
         const error_json = try errors.createErrorResponse(allocator, msg, .invalid_request_error, null);
         defer allocator.free(error_json);
         return http.sendJsonResponse(connection, .bad_request, error_json);
     };
-    // Reload smart routing and pricing rates to reflect config changes
+
+    app_config.writeRaw(allocator, body) catch |err| {
+        staged.discard();
+        log.err("Config write failed: {}", .{err});
+        const error_json = try errors.createErrorResponse(allocator, "Failed to write config", .invalid_request_error, null);
+        defer allocator.free(error_json);
+        return http.sendJsonResponse(connection, .bad_request, error_json);
+    };
+
+    // Apply the change without a restart: providers, cost controls and rates
+    // (new requests use them; running ones finish on the previous generation),
+    // smart routing and pricing. Server, logging and statistics sections still
+    // need a restart.
+    staged.commit();
     smart_routing.reload(body);
     {
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true }) catch null;
-        if (parsed) |p| {
-            defer p.deinit();
-            var tmp_cfg = config_mod.Config.parseFromJson(allocator, p) catch null;
-            if (tmp_cfg) |*c| {
-                defer c.deinit();
-                pricing.loadFromConfig(c);
-            }
-        }
+        const lease = config_mod.acquire();
+        defer lease.release();
+        pricing.loadFromConfig(lease.config());
     }
     try http.sendJsonResponse(connection, .ok, "{\"ok\":true}");
 }
@@ -176,10 +185,7 @@ fn dispatchProviderAuth(
     }
 
     if (eql(u8, method, "POST")) {
-        const result = config_mod.initiateAuth(allocator, provider_name, .{
-            .callback_success_html = templates.callback_success,
-            .callback_error_html = templates.callback_error,
-        });
+        const result = config_mod.initiateAuth(allocator, provider_name);
         switch (result) {
             .authenticated => {
                 return http.sendJsonResponse(connection, .ok, "{\"status\":\"authenticated\"}");

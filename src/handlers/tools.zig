@@ -28,10 +28,10 @@
 const std = @import("std");
 const core = @import("zag-core");
 const net = core.net;
-const fs = core.fs;
-const env = core.env;
+const fs = @import("../fs.zig");
+const env = @import("../env.zig");
 const log = core.log;
-const config_mod = core.config;
+const app_config = @import("../config.zig");
 
 const http = @import("../http.zig");
 
@@ -226,15 +226,7 @@ fn writeToolFile(allocator: std.mem.Allocator, tool: Tool, json: []const u8) !vo
         try fs.cwd().makePath(path[0..slash]);
     }
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
-    defer allocator.free(tmp_path);
-
-    const tmp = try fs.cwd().createFile(tmp_path, .{ .truncate = true });
-    errdefer fs.cwd().deleteFile(tmp_path) catch {};
-    try tmp.writeAll(json);
-    tmp.close();
-
-    try fs.cwd().rename(tmp_path, path);
+    try fs.atomicWriteFile(path, json);
     log.info("Tool settings written to {s} ({d} bytes)", .{ path, json.len });
 }
 
@@ -246,7 +238,7 @@ fn proxyBaseUrl(allocator: std.mem.Allocator) ![]u8 {
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
 
-    const raw = config_mod.readRaw(allocator) catch null;
+    const raw = app_config.readRaw(allocator) catch null;
     if (raw) |r| {
         defer allocator.free(r);
         const parsed = std.json.parseFromSlice(std.json.Value, allocator, r, .{}) catch null;

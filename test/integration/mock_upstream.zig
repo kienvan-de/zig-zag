@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const core = @import("zag-core");
+const fs = @import("fs");
 const net = core.net;
 const recorder = @import("recorder.zig");
 
@@ -151,7 +152,7 @@ pub const MockUpstream = struct {
         const txt_path = std.fmt.allocPrint(self.allocator, "test/cases/{s}/upstream_res.txt", .{self.case_name}) catch return false;
         defer self.allocator.free(txt_path);
 
-        const file = core.fs.cwd().openFile(txt_path, .{}) catch return false;
+        const file = fs.cwd().openFile(txt_path, .{}) catch return false;
         file.close();
         return true;
     }

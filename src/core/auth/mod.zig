@@ -20,6 +20,7 @@
 //! - `pkce` - PKCE (Proof Key for Code Exchange) generation
 //! - `oidc` - OIDC discovery and authorization URL building
 //! - `oauth` - OAuth 2.0 token exchange and refresh
+//! - `authorizer` - consumer-supplied interactive step (open link, receive redirect)
 //!
 //! Usage:
 //! ```zig
@@ -43,7 +44,7 @@
 pub const pkce = @import("pkce.zig");
 pub const oidc = @import("oidc.zig");
 pub const oauth = @import("oauth.zig");
-pub const callback_server = @import("callback_server.zig");
+pub const authorizer = @import("authorizer.zig");
 
 // Re-export commonly used types
 pub const PKCE = pkce.PKCE;
@@ -55,7 +56,7 @@ pub const TokenResponse = oauth.TokenResponse;
 pub const ExchangeCodeParams = oauth.ExchangeCodeParams;
 pub const RefreshTokenParams = oauth.RefreshTokenParams;
 pub const OAuth = oauth.OAuth;
-pub const CallbackConfig = callback_server.CallbackConfig;
-pub const CallbackResult = callback_server.CallbackResult;
+pub const AuthorizationRequest = authorizer.AuthorizationRequest;
+pub const AuthorizationResponse = authorizer.AuthorizationResponse;
 pub const DeviceFlowParams = oauth.DeviceFlowParams;
 pub const DeviceCodeResponse = oauth.DeviceCodeResponse;

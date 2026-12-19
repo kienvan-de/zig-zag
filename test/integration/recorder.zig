@@ -14,7 +14,8 @@
 
 const std = @import("std");
 const core = @import("zag-core");
-const env = core.env;
+const fs = @import("fs");
+const env = fs.env;
 
 /// Records HTTP requests and responses to JSON files for test verification
 pub const Recorder = struct {
@@ -27,7 +28,7 @@ pub const Recorder = struct {
         errdefer allocator.free(output_dir_copy);
 
         // Ensure output directory exists
-        core.fs.cwd().makePath(output_dir_copy) catch |err| {
+        fs.cwd().makePath(output_dir_copy) catch |err| {
             if (err != error.PathAlreadyExists) {
                 allocator.free(output_dir_copy);
                 return err;
@@ -46,10 +47,10 @@ pub const Recorder = struct {
 
     /// Clean up recorded files (useful before test runs)
     pub fn clean(self: *Recorder) !void {
-        core.fs.cwd().makePath(self.output_dir) catch |err| {
+        fs.cwd().makePath(self.output_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
-        var dir = try core.fs.cwd().openDir(self.output_dir, .{ .iterate = true });
+        var dir = try fs.cwd().openDir(self.output_dir, .{ .iterate = true });
         defer dir.close();
 
         var it = dir.iterate();
@@ -72,7 +73,7 @@ pub fn listCaseDirs(allocator: std.mem.Allocator, cases_root: []const u8) ![][]c
         case_dirs.deinit(allocator);
     }
 
-    var dir = core.fs.cwd().openDir(cases_root, .{ .iterate = true }) catch |err| {
+    var dir = fs.cwd().openDir(cases_root, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) {
             return try case_dirs.toOwnedSlice(allocator);
         }
@@ -126,7 +127,7 @@ pub fn readCaseFile(
     const path = try buildCasePath(allocator, cases_root, case_name, filename);
     defer allocator.free(path);
 
-    return try core.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+    return try fs.cwd().readFileAlloc(allocator, path, max_bytes);
 }
 
 pub fn writeCaseFile(
@@ -139,7 +140,7 @@ pub fn writeCaseFile(
     const path = try buildCasePath(allocator, cases_root, case_name, filename);
     defer allocator.free(path);
 
-    const file = try core.fs.cwd().createFile(path, .{ .truncate = true });
+    const file = try fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
 
     try file.writeAll(contents);

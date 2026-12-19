@@ -1,37 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Filesystem utilities for zig-zag.
+//! Filesystem utilities for the zig-zag wrapper (everything that reads or
+//! writes files on behalf of persistence lives here, never in core).
 //!
 //! Replaces the removed `std.fs.cwd().openFile/createFile/deleteFile/makePath/rename`
 //! from Zig 0.16 using libc POSIX APIs. These do NOT require an `io: std.Io` parameter.
 //!
 //! Usage:
-//!   const fs = @import("fs.zig");  // or core.fs from wrapper layer
+//!   const fs = @import("fs.zig");
 //!   const file = fs.cwd().openFile(path, .{}) catch |err| { ... };
 //!   defer file.close();
 //!   const data = try file.readToEndAlloc(allocator, max_size);
+//!
+//! Also holds the path conventions for zig-zag's own data (`zigZagDataPath`) and
+//! for the Copilot token file shared with other apps (`vendorConfigPath`).
+//!
+//! Core has no counterpart: it never touches the filesystem and asks the consumer
+//! (through the interfaces in docs/embedding.md) for anything it needs from the OS.
 
 const std = @import("std");
+const core = @import("zag-core");
 const c = std.c;
 const posix = std.posix;
 
-pub const max_path_bytes = std.fs.max_path_bytes;
+/// Environment access lives next to the filesystem helpers; re-exported so the
+/// test tooling (which gets this file as the `fs` module) needs a single import.
+pub const env = @import("env.zig");
 
-/// Read all content from a file descriptor into allocated memory (up to max_bytes).
-/// Useful for reading stdout/stderr from child processes.
-pub fn readFdAlloc(allocator: std.mem.Allocator, fd: posix.fd_t, max_bytes: usize) ![]u8 {
-    var result: std.ArrayList(u8) = .empty;
-    errdefer result.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    while (result.items.len < max_bytes) {
-        const n = posix.read(fd, &buf) catch |err| {
-            if (err == error.WouldBlock) continue;
-            return error.ReadFailed;
-        };
-        if (n == 0) break;
-        try result.appendSlice(allocator, buf[0..n]);
-    }
-    return result.toOwnedSlice(allocator);
-}
+pub const max_path_bytes = std.fs.max_path_bytes;
 
 /// A file handle wrapping a POSIX fd.
 pub const File = struct {
@@ -69,7 +64,7 @@ pub const File = struct {
 
     /// Stat the file to get its size (cross-platform via std.Io.File).
     pub fn stat(self: File) !Stat {
-        const time = @import("time.zig");
+        const time = core.time;
         const io_file = std.Io.File{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         const s = io_file.stat(time.io()) catch return error.StatFailed;
         return .{ .size = s.size };
@@ -78,7 +73,7 @@ pub const File = struct {
     /// Seek to the end of the file (for appending). Cross-platform via std.Io.
     pub fn seekFromEnd(self: File, offset: i64) !void {
         _ = offset; // only offset=0 (seek to end) is used in this codebase
-        const t = @import("time.zig");
+        const t = core.time;
         const io = t.io();
         const io_file = std.Io.File{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         const len = try io_file.length(io);
@@ -263,9 +258,30 @@ pub fn cwd() Dir {
     return Dir{};
 }
 
-/// Open a file by absolute path (matches old std.fs.openFileAbsolute).
-pub fn openFileAbsolute(path: []const u8, options: OpenFileOptions) !File {
-    return openFileImpl(path, options.mode == .write_only, false);
+/// Atomically replace the file at `path` with `data`.
+///
+/// Writes to a sibling `<path>.tmp` file, then renames it over `path`, so a
+/// concurrent reader (or a crash mid-write) never observes a partial file.
+/// The temp file is removed on failure. The parent directory must exist.
+///
+/// Errors: `PathTooLong`, `FileNotFound` (temp file could not be created),
+/// `WriteFailed`, `RenameFailed`.
+pub fn atomicWriteFile(path: []const u8, data: []const u8) !void {
+    var tmp_buf: [max_path_bytes]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return error.PathTooLong;
+
+    const tmp_file = try cwd().createFile(tmp_path, .{ .truncate = true });
+    tmp_file.writeAll(data) catch |err| {
+        tmp_file.close();
+        cwd().deleteFile(tmp_path) catch {};
+        return err;
+    };
+    tmp_file.close();
+
+    cwd().rename(tmp_path, path) catch |err| {
+        cwd().deleteFile(tmp_path) catch {};
+        return err;
+    };
 }
 
 // ============================================================================
@@ -277,12 +293,9 @@ pub fn openFileAbsolute(path: []const u8, options: OpenFileOptions) !File {
 /// Linux) for back-compatibility with existing installations. Windows uses
 /// `%LOCALAPPDATA%\zig-zag\`.
 ///
-/// This is distinct from `appDataPath` which uses platform-native conventions
-/// (e.g. `~/Library/Application Support/` on macOS). zig-zag's documented
-/// config location is `~/.config/zig-zag/` — use this function for any file
-/// that lives alongside `config.json`.
+/// zig-zag's documented config location is `~/.config/zig-zag/` — use this
+/// function for any file that lives alongside `config.json`.
 pub fn zigZagDataPath(buf: []u8, filename: []const u8) ?[]const u8 {
-    const env = @import("env.zig");
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) {
         const base = env.get("LOCALAPPDATA") orelse return null;
@@ -290,42 +303,6 @@ pub fn zigZagDataPath(buf: []u8, filename: []const u8) ?[]const u8 {
     }
     const home = env.get("HOME") orelse return null;
     return std.fmt.bufPrint(buf, "{s}/.config/zig-zag/{s}", .{ home, filename }) catch null;
-}
-
-/// directory into `buf`. Returns the written slice, or null on failure.
-///
-/// | Platform | Base dir env var | Path format |
-/// |----------|------------------|-------------|
-/// | Windows  | LOCALAPPDATA     | %LOCALAPPDATA%\<app>\<filename> |
-/// | macOS    | HOME             | $HOME/Library/Application Support/<app>/<filename> |
-/// | Linux    | XDG_DATA_HOME or HOME | $XDG_DATA_HOME/<app>/<filename> or $HOME/.local/share/<app>/<filename> |
-/// | other    | HOME             | $HOME/.config/<app>/<filename> |
-///
-/// Callers typically pass the application name (e.g. "zig-zag") and a
-/// filename (e.g. "config.json"). The returned slice is a sub-slice of `buf`.
-pub fn appDataPath(buf: []u8, app: []const u8, filename: []const u8) ?[]const u8 {
-    const env = @import("env.zig");
-    const builtin = @import("builtin");
-    return switch (builtin.os.tag) {
-        .windows => blk: {
-            const base = env.get("LOCALAPPDATA") orelse break :blk null;
-            break :blk std.fmt.bufPrint(buf, "{s}\\{s}\\{s}", .{ base, app, filename }) catch null;
-        },
-        .macos, .ios, .tvos, .watchos, .visionos => blk: {
-            const home = env.get("HOME") orelse break :blk null;
-            break :blk std.fmt.bufPrint(buf, "{s}/Library/Application Support/{s}/{s}", .{ home, app, filename }) catch null;
-        },
-        .linux => blk: {
-            if (env.get("XDG_DATA_HOME")) |xdg|
-                break :blk std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ xdg, app, filename }) catch null;
-            const home = env.get("HOME") orelse break :blk null;
-            break :blk std.fmt.bufPrint(buf, "{s}/.local/share/{s}/{s}", .{ home, app, filename }) catch null;
-        },
-        else => blk: {
-            const home = env.get("HOME") orelse break :blk null;
-            break :blk std.fmt.bufPrint(buf, "{s}/.config/{s}/{s}", .{ home, app, filename }) catch null;
-        },
-    };
 }
 
 /// Write the platform-specific path for a file inside a vendor application's
@@ -337,7 +314,6 @@ pub fn appDataPath(buf: []u8, app: []const u8, filename: []const u8) ?[]const u8
 /// | Windows  | APPDATA          | %APPDATA%\<vendor>\<filename> |
 /// | other    | HOME             | $HOME/.config/<vendor>/<filename> |
 pub fn vendorConfigPath(buf: []u8, vendor: []const u8, filename: []const u8) ?[]const u8 {
-    const env = @import("env.zig");
     const builtin = @import("builtin");
     if (builtin.os.tag == .windows) {
         const base = env.get("APPDATA") orelse return null;
@@ -345,18 +321,6 @@ pub fn vendorConfigPath(buf: []u8, vendor: []const u8, filename: []const u8) ?[]
     }
     const home = env.get("HOME") orelse return null;
     return std.fmt.bufPrint(buf, "{s}/.config/{s}/{s}", .{ home, vendor, filename }) catch null;
-}
-
-/// Same as vendorConfigPath but returns the directory (no filename appended).
-pub fn vendorConfigDir(buf: []u8, vendor: []const u8) ?[]const u8 {
-    const env = @import("env.zig");
-    const builtin = @import("builtin");
-    if (builtin.os.tag == .windows) {
-        const base = env.get("APPDATA") orelse return null;
-        return std.fmt.bufPrint(buf, "{s}\\{s}", .{ base, vendor }) catch null;
-    }
-    const home = env.get("HOME") orelse return null;
-    return std.fmt.bufPrint(buf, "{s}/.config/{s}", .{ home, vendor }) catch null;
 }
 
 // ============================================================================
@@ -381,4 +345,28 @@ fn toNullTerminated(path: []const u8, buf: *[max_path_bytes]u8) ?[*:0]const u8 {
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     return buf[0..path.len :0];
+}
+
+test "atomicWriteFile writes, replaces and leaves no temp file" {
+    var path_buf: [max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/zag-fs-test-{d}.txt", .{std.c.getpid()});
+    defer cwd().deleteFile(path) catch {};
+
+    try atomicWriteFile(path, "first");
+    try atomicWriteFile(path, "second");
+
+    const content = try cwd().readFileAlloc(std.testing.allocator, path, 1024);
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqualStrings("second", content);
+
+    var tmp_buf: [max_path_bytes]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
+    try std.testing.expectError(error.FileNotFound, cwd().openFile(tmp_path, .{}));
+}
+
+test "atomicWriteFile fails cleanly when the directory is missing" {
+    try std.testing.expectError(
+        error.FileNotFound,
+        atomicWriteFile("/nonexistent-zag-dir/x.json", "data"),
+    );
 }

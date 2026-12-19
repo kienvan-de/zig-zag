@@ -15,7 +15,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const core = @import("zag-core");
-const env = core.env;
 const core_config = core.config;
 const log = core.log;
 const token_cache = core.cache;
@@ -27,6 +26,11 @@ const pricing = core.pricing;
 const utils = core.utils;
 const smart_routing = core.smart_routing;
 const app_config = @import("config.zig");
+const metrics_file = @import("metrics.zig");
+const copilot_file = @import("copilot.zig");
+const curl_transport = @import("curl.zig");
+const auth_callback = @import("auth_callback.zig");
+const process_stats = @import("process_stats.zig");
 const server = @import("server.zig");
 
 const version = build_options.version;
@@ -129,7 +133,11 @@ fn serverThreadFn(s: *State) void {
     defer token_cache.deinit();
 
     // 2. Resolve config path and load config
-    const config_path = resolveConfigPath();
+    const config_path = app_config.initConfigPath() catch {
+        server_status.store(.err, .release);
+        server_error_code.store(.config_load_failed, .release);
+        return;
+    };
     var cfg = app_config.AppConfig.loadFromFile(allocator, config_path) catch {
         server_status.store(.err, .release);
         server_error_code.store(.config_load_failed, .release);
@@ -171,12 +179,12 @@ fn serverThreadFn(s: *State) void {
     // Check if budget period expired while the proxy was offline and reset costs/tokens if so.
     utils.checkBudgetPeriodOnStartup(&cfg.core);
 
-    // Set global config singleton + config file path for core module access
-    core_config.set(&cfg.core, config_path);
+    // Set global config singleton for core module access
+    core_config.set(&cfg.core);
 
     // Initialize smart routing from config
     {
-        const raw = core_config.readRaw(allocator) catch null;
+        const raw = app_config.readRaw(allocator) catch null;
         if (raw) |r| {
             defer allocator.free(r);
             smart_routing.init(allocator, r);
@@ -230,6 +238,14 @@ export fn startServer() bool {
     // Ignore SIGPIPE so writes to sockets closed by the peer return EPIPE
     // instead of terminating the process.
     core.net.ignoreSigpipe();
+
+    // Register file-backed persistence for core state (core itself never touches files)
+    app_config.installRoutingStore();
+    metrics_file.install();
+    copilot_file.install();
+    curl_transport.install();
+    auth_callback.install();
+    process_stats.install();
 
     // Load persisted metrics (tokens, costs, period_start) from previous session
     metrics.initUsageMap(std.heap.page_allocator);
@@ -386,16 +402,4 @@ export fn getVersion() [*:0]const u8 {
     return version.ptr[0..version.len :0];
 }
 
-// ============================================================================
-// Config path resolution — wrapper responsibility (not in core)
-// ============================================================================
-
 const builtin = @import("builtin");
-
-var resolved_path_buf: [core.fs.max_path_bytes]u8 = undefined;
-
-/// Resolve config file path: $ZIG_ZAG_CONFIG env var, or OS-specific default.
-fn resolveConfigPath() []const u8 {
-    if (env.get("ZIG_ZAG_CONFIG")) |env_path| return env_path;
-    return core.fs.zigZagDataPath(&resolved_path_buf, "config.json") orelse "config.json";
-}

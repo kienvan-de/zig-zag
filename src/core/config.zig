@@ -13,8 +13,9 @@
 // limitations under the License.
 
 const std = @import("std");
-const fs = @import("fs.zig");
 const time = @import("time.zig");
+const sync = @import("sync.zig");
+const app_cache = @import("cache/app_cache.zig");
 const Allocator = std.mem.Allocator;
 const provider_mod = @import("provider.zig");
 const log_mod = @import("log.zig");
@@ -28,58 +29,244 @@ const HaiClient = @import("providers/hai/client.zig").HaiClient;
 // Global config singleton — set by wrapper, accessed by core
 // ============================================================================
 
-var global_config: ?*const Config = null;
-var config_path_buf: [fs.max_path_bytes]u8 = undefined;
-var config_path_len: usize = 0;
+/// One immutable configuration generation, shared by reference counting.
+///
+/// A request borrows the `Config` for its whole lifetime (provider clients hold
+/// pointers into its parsed JSON), and a streaming request can run for minutes —
+/// so a reload must never free a config that is still in use. Instead every user
+/// takes a `Lease` (refcount + 1) and the generation is freed when the last lease
+/// is released after it was replaced.
+const Snapshot = struct {
+    /// Allocator that created this snapshot (and the owned config, if any). Kept
+    /// here so freeing never has to read through `cfg`.
+    allocator: Allocator,
+    /// The configuration of this generation.
+    cfg: *const Config,
+    /// Set when core owns `cfg` (a reloaded generation): freed together with the
+    /// snapshot. Null when `cfg` is borrowed from the consumer (`set`).
+    owned: ?*Config,
+    /// The current-generation reference plus one per outstanding lease. Guarded by `g_mutex`.
+    refs: usize,
+};
 
-/// Set the global config singleton reference and store the config file path.
+/// The current generation (null before `set` / after `clear`). Guarded by `g_mutex`.
+var g_current: ?*Snapshot = null;
+var g_mutex: sync.Mutex = .{};
+
+/// A counted reference to one configuration generation. Obtain with `acquire()`
+/// and give back with `release()`. The `*const Config` from `config()` — and
+/// everything borrowed from it, such as `ProviderConfig` pointers — stays valid
+/// until `release()`, even if the configuration is reloaded meanwhile.
+pub const Lease = struct {
+    snapshot: *Snapshot,
+
+    pub fn config(self: Lease) *const Config {
+        return self.snapshot.cfg;
+    }
+
+    /// Another lease on the same generation (for work that outlives the caller,
+    /// e.g. a background task).
+    pub fn retain(self: Lease) Lease {
+        g_mutex.lock();
+        defer g_mutex.unlock();
+        self.snapshot.refs += 1;
+        return self;
+    }
+
+    pub fn release(self: Lease) void {
+        dropRef(self.snapshot);
+    }
+};
+
+/// Drop one reference; frees the snapshot (and its owned config) at zero.
+fn dropRef(snapshot: *Snapshot) void {
+    g_mutex.lock();
+    snapshot.refs -= 1;
+    const last = snapshot.refs == 0;
+    g_mutex.unlock();
+    if (!last) return;
+
+    const allocator = snapshot.allocator;
+    if (snapshot.owned) |owned| {
+        owned.deinit();
+        allocator.destroy(owned);
+    }
+    allocator.destroy(snapshot);
+}
+
+/// Install `snapshot` as the current generation and drop the reference held on the previous one.
+fn swapCurrent(snapshot: ?*Snapshot) void {
+    g_mutex.lock();
+    const old = g_current;
+    g_current = snapshot;
+    g_mutex.unlock();
+    if (old) |o| dropRef(o);
+}
+
+/// Set the global config singleton reference.
 ///
 /// Must be called **exactly once** by the wrapper (e.g. `main.zig` or `lib.zig`)
-/// after `Config.parseFromJson()` completes successfully.
-/// All core modules obtain configuration via `config.get()`, so the proxy will
+/// after `Config.parseFromJson()` completes successfully. `cfg` stays owned by the
+/// caller and must outlive its use (call `clear()` before destroying it).
+/// All core modules obtain configuration via `config.acquire()`, so the proxy will
 /// panic on the first access if this function was never called.
 ///
-/// The `path` is stored internally so that `readRaw()` and `writeRaw()` can
-/// access the same file without the caller passing it again.
+/// Core has no notion of where the configuration document lives (a file, a
+/// database, memory, ...): loading and saving it is the consumer's job. Core only
+/// receives the parsed `Config` — at startup through this function, and later
+/// changes through `stage()` + `Staged.commit()`.
 ///
 /// **Example (wrapper startup)**:
 /// ```zig
-/// const path = resolveConfigPath();   // wrapper decides the path
 /// var cfg = try Config.parseFromJson(allocator, parsed);
-/// config.set(&cfg, path);
+/// config.set(&cfg);
 /// ```
-pub fn set(cfg: *const Config, path: []const u8) void {
-    global_config = cfg;
-    @memcpy(config_path_buf[0..path.len], path);
-    config_path_len = path.len;
+pub fn set(cfg: *const Config) void {
+    const snapshot = cfg.allocator.create(Snapshot) catch @panic("out of memory creating config snapshot");
+    snapshot.* = .{ .allocator = cfg.allocator, .cfg = cfg, .owned = null, .refs = 1 };
+    swapCurrent(snapshot);
 }
 
-/// Clear the global config singleton and stored path.
-/// Must be called before the Config pointed to by set() is destroyed
+/// Clear the global config singleton.
+/// Must be called before the Config passed to set() is destroyed
 /// (e.g. in lib.zig's serverThreadFn defer chain, before the GPA tears down).
-/// Any call to get() or getPath() after clear() and before the next set() will
+/// Any call to acquire() after clear() and before the next set() will
 /// panic — that is intentional and preferable to a silent use-after-free.
 pub fn clear() void {
-    global_config = null;
-    config_path_len = 0;
+    swapCurrent(null);
 }
 
-/// Return the stored config file path.
-/// Panics if `set()` has not been called yet.
-pub fn getPath() []const u8 {
-    if (config_path_len == 0) @panic("config path not set — call config.set() first");
-    return config_path_buf[0..config_path_len];
-}
-
-/// Return the global config singleton.
+/// Take a lease on the current configuration. Use it for the whole unit of work
+/// (a request, an auth flow) and `release()` it afterwards:
 ///
-/// This is the primary entry-point used throughout the core and handler code
-/// to read configuration at runtime.  It is safe to call from any thread
-/// because the pointer is set once at startup and never mutated afterwards.
+/// ```zig
+/// const lease = config.acquire();
+/// defer lease.release();
+/// const cfg = lease.config();
+/// ```
+///
+/// This is the primary entry point used by core and handler code to read
+/// configuration at runtime. Safe to call from any thread, also while the
+/// configuration is being reloaded.
 ///
 /// **Panics** if `set()` has not been called yet.
-pub fn get() *const Config {
-    return global_config orelse @panic("config not set — call config.set() first");
+pub fn acquire() Lease {
+    g_mutex.lock();
+    defer g_mutex.unlock();
+    const snapshot = g_current orelse @panic("config not set — call config.set() first");
+    snapshot.refs += 1;
+    return .{ .snapshot = snapshot };
+}
+
+/// A parsed, not yet active configuration generation (see `stage`).
+/// Either `commit()` it or `discard()` it.
+pub const Staged = struct {
+    snapshot: *Snapshot,
+
+    /// Make this generation current. Requests already running keep the old one
+    /// until they finish. Cached model lists of providers whose configuration
+    /// changed (or that were added/removed) are dropped.
+    pub fn commit(self: Staged) void {
+        g_mutex.lock();
+        const previous = g_current;
+        g_mutex.unlock();
+        if (previous) |prev| invalidateChangedProviderCaches(prev.cfg, self.snapshot.cfg);
+        swapCurrent(self.snapshot);
+    }
+
+    /// Throw this generation away without activating it.
+    pub fn discard(self: Staged) void {
+        dropRef(self.snapshot);
+    }
+};
+
+/// Parse `raw_json` (a full `config.json`) into a new configuration generation
+/// without activating it, so the caller can persist the document first and only
+/// then `commit()` — an unusable document is rejected before anything is written.
+///
+/// Uses the allocator of the current configuration, which must outlive reloads.
+/// Fails with `error.InvalidJson` (not parseable), `error.InvalidConfigFormat`
+/// (no usable `providers` object) or other parse errors; the current configuration
+/// is untouched on failure.
+pub fn stage(raw_json: []const u8) !Staged {
+    const lease = acquire();
+    defer lease.release();
+    const allocator = lease.config().allocator;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{ .ignore_unknown_fields = true }) catch {
+        return error.InvalidJson;
+    };
+    // On success `parsed` belongs to the Config; on failure we must free it here.
+    var cfg = Config.parseFromJson(allocator, parsed) catch |err| {
+        parsed.deinit();
+        return err;
+    };
+    errdefer cfg.deinit();
+
+    const owned = try allocator.create(Config);
+    errdefer allocator.destroy(owned);
+    owned.* = cfg;
+
+    const snapshot = try allocator.create(Snapshot);
+    snapshot.* = .{ .allocator = allocator, .cfg = owned, .owned = owned, .refs = 1 };
+    return .{ .snapshot = snapshot };
+}
+
+/// Parse and activate `raw_json` in one step (`stage` + `commit`).
+pub fn reload(raw_json: []const u8) !void {
+    const staged = try stage(raw_json);
+    staged.commit();
+}
+
+/// Drop cached model lists of providers that differ between `old` and `new`.
+/// Tokens are deliberately kept: dropping them would force an interactive login
+/// just because an unrelated option changed; users can revoke through the auth API.
+fn invalidateChangedProviderCaches(old: *const Config, new: *const Config) void {
+    var it = old.providers.iterator();
+    while (it.next()) |entry| {
+        const changed = if (new.providers.getPtr(entry.key_ptr.*)) |n|
+            !jsonEql(entry.value_ptr.raw, n.raw)
+        else
+            true; // removed
+        if (changed) removeModelsCache(entry.key_ptr.*);
+    }
+    var nit = new.providers.iterator();
+    while (nit.next()) |entry| {
+        if (!old.providers.contains(entry.key_ptr.*)) removeModelsCache(entry.key_ptr.*); // added
+    }
+}
+
+fn removeModelsCache(provider_name: []const u8) void {
+    var buf: [192]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "models:{s}", .{provider_name}) catch return;
+    app_cache.remove(key);
+}
+
+/// Deep equality of two JSON values (object key order is irrelevant).
+fn jsonEql(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |v| v == b.bool,
+        .integer => |v| v == b.integer,
+        .float => |v| v == b.float,
+        .number_string => |v| std.mem.eql(u8, v, b.number_string),
+        .string => |v| std.mem.eql(u8, v, b.string),
+        .array => |v| blk: {
+            if (v.items.len != b.array.items.len) break :blk false;
+            for (v.items, b.array.items) |x, y| if (!jsonEql(x, y)) break :blk false;
+            break :blk true;
+        },
+        .object => |v| blk: {
+            if (v.count() != b.object.count()) break :blk false;
+            var it = v.iterator();
+            while (it.next()) |e| {
+                const other = b.object.get(e.key_ptr.*) orelse break :blk false;
+                if (!jsonEql(e.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
 }
 
 /// Provider-specific configuration backed by a raw JSON object.
@@ -244,7 +431,7 @@ pub const CostControlsConfig = struct {
 /// ```
 /// var cfg = try Config.parseFromJson(allocator, parsed);
 /// defer cfg.deinit();
-/// config.set(&cfg, path);
+/// config.set(&cfg);
 /// ```
 pub const Config = struct {
     allocator: Allocator,
@@ -421,92 +608,19 @@ pub const Config = struct {
 pub const ConfigError = @import("errors.zig").ConfigError;
 
 // ============================================================================
-// Raw Config File Access
-// ============================================================================
-
-/// Read the raw config file as an unprocessed byte slice.
-///
-/// Uses the config file path stored by `set()`.
-/// The caller **owns** the returned slice and must free it with `allocator`.
-/// Maximum file size: 1 MB.
-pub fn readRaw(allocator: std.mem.Allocator) ![]const u8 {
-    const config_path = getPath();
-
-    const file = fs.cwd().openFile(config_path, .{}) catch |err| {
-        log_mod.err("readRaw: failed to open config file: {s}", .{config_path});
-        return err;
-    };
-    defer file.close();
-
-    return file.readToEndAlloc(allocator, 1024 * 1024); // 1MB max
-}
-
-/// Atomically write raw JSON bytes to the config file.
-///
-/// 1. **Validates** that `json` is syntactically valid JSON — refuses to
-///    write malformed data (returns `error.InvalidConfigFormat`).
-/// 2. Writes to a temporary `.tmp` sibling file.
-/// 3. Performs an atomic **rename** (`.tmp` → config path) so that readers
-///    never observe a partially-written file, even on crash.
-///
-/// Uses the config file path stored by `set()`.
-pub fn writeRaw(allocator: std.mem.Allocator, json: []const u8) !void {
-    // Validate JSON first — refuse to write garbage
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch {
-        return error.InvalidConfigFormat;
-    };
-    parsed.deinit();
-
-    const config_path = getPath();
-
-    // Build .tmp path
-    var tmp_buf: [fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{config_path});
-
-    // Write to .tmp
-    const tmp_file = fs.cwd().createFile(tmp_path, .{ .truncate = true }) catch |err| {
-        log_mod.err("writeRaw: failed to create tmp file: {s}", .{tmp_path});
-        return err;
-    };
-    errdefer fs.cwd().deleteFile(tmp_path) catch {};
-
-    try tmp_file.writeAll(json);
-    tmp_file.close();
-
-    // Atomic rename .tmp → config file
-    fs.cwd().rename(tmp_path, config_path) catch |err| {
-        log_mod.err("writeRaw: failed to rename {s} → {s}", .{ tmp_path, config_path });
-        return err;
-    };
-
-    log_mod.info("Config written to {s} ({d} bytes)", .{ config_path, json.len });
-}
-
-// ============================================================================
 // Provider Auth API
 // ============================================================================
 
 /// Unified auth status across all providers.
 ///
 /// - `authenticated` — a valid cached token exists; the provider is ready.
-/// - `configured`    — credentials exist on disk but no cached token yet
-///                     (Copilot-specific: `apps.json` has an entry).
+/// - `configured`    — credentials are stored but no token is cached yet
+///                     (Copilot-specific: the token store has an OAuth token).
 /// - `unauthenticated` — no credentials and no cached token.
 pub const AuthStatus = enum {
     authenticated,
     configured,
     unauthenticated,
-};
-
-/// Options for `initiateAuth`. All fields are optional — use `.{}` for defaults.
-pub const AuthOptions = struct {
-    /// HTML served to the browser on a successful OAuth callback.
-    /// Defaults to the built-in inline page in callback_server.zig.
-    callback_success_html: ?[]const u8 = null,
-    /// HTML template served on a failed OAuth callback.
-    /// Must contain a {{ERROR_MESSAGE}} placeholder.
-    /// Defaults to the built-in inline page in callback_server.zig.
-    callback_error_html: ?[]const u8 = null,
 };
 
 /// Result of `initiateAuth`.
@@ -536,7 +650,9 @@ pub const AuthResult = union(enum) {
 ///
 /// Unknown or unconfigured provider names return `.unauthenticated`.
 pub fn checkAuthStatus(allocator: Allocator, provider_name: []const u8) AuthStatus {
-    const cfg = get();
+    const lease = acquire();
+    defer lease.release();
+    const cfg = lease.config();
     const eql = std.mem.eql;
 
     if (eql(u8, provider_name, "copilot")) {
@@ -586,16 +702,19 @@ pub fn checkAuthStatus(allocator: Allocator, provider_name: []const u8) AuthStat
 /// If a device flow is already pending, returns the in-progress codes.
 ///
 /// **SAP AI Core / HAI:** Blocks until the auth flow completes (client-
-/// credentials grant or browser-based OIDC respectively).  Returns
+/// credentials grant or interactive OIDC login via the consumer-registered
+/// authorizer, respectively).  Returns
 /// `.authenticated` on success or `.err` on failure.
 ///
 /// Unknown or unconfigured providers return `.err`.
-pub fn initiateAuth(allocator: Allocator, provider_name: []const u8, options: AuthOptions) AuthResult {
-    const cfg = get();
+pub fn initiateAuth(allocator: Allocator, provider_name: []const u8) AuthResult {
+    const lease = acquire();
+    defer lease.release();
+    const cfg = lease.config();
     const eql = std.mem.eql;
 
     if (eql(u8, provider_name, "copilot")) {
-        return initiateCopilotAuth(allocator, cfg, provider_name);
+        return initiateCopilotAuth(allocator, lease, provider_name);
     }
 
     if (eql(u8, provider_name, "sap_ai_core")) {
@@ -603,7 +722,7 @@ pub fn initiateAuth(allocator: Allocator, provider_name: []const u8, options: Au
     }
 
     if (eql(u8, provider_name, "hai")) {
-        return initiateHaiAuth(allocator, cfg, provider_name, options);
+        return initiateHaiAuth(allocator, cfg, provider_name);
     }
 
     return .{ .err = .{ .message = "Unknown provider" } };
@@ -611,12 +730,14 @@ pub fn initiateAuth(allocator: Allocator, provider_name: []const u8, options: Au
 
 /// Revoke cached tokens for a provider.
 ///
-/// Clears the in-memory token cache (and, for Copilot, the `apps.json`
-/// entry).  Resets any in-progress device flow state.
+/// Clears the in-memory token cache (and, for Copilot, the stored OAuth
+/// token via the token store).  Resets any in-progress device flow state.
 ///
 /// No-op for unknown or unconfigured providers.
 pub fn revokeAuth(allocator: Allocator, provider_name: []const u8) void {
-    const cfg = get();
+    const lease = acquire();
+    defer lease.release();
+    const cfg = lease.config();
     const eql = std.mem.eql;
 
     if (eql(u8, provider_name, "copilot")) {
@@ -671,6 +792,9 @@ var device_flow_state: DeviceFlowState = .{
 /// Uses fixed-size buffers so it can be allocated with page_allocator
 /// (survives after the request's arena allocator is freed).
 const DeviceFlowThreadArgs = struct {
+    /// Keeps the configuration generation that `provider_config` points into alive
+    /// for as long as the detached task runs (released by the task).
+    lease: Lease,
     provider_config: *const ProviderConfig,
     device_code: [256]u8,
     device_code_len: usize,
@@ -681,6 +805,7 @@ const DeviceFlowThreadArgs = struct {
 fn deviceFlowPollTask(args_ptr: *DeviceFlowThreadArgs) std.Io.Cancelable!void {
     const args = args_ptr.*;
     defer std.heap.page_allocator.destroy(args_ptr);
+    defer args.lease.release();
 
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
@@ -704,7 +829,8 @@ fn deviceFlowPollTask(args_ptr: *DeviceFlowThreadArgs) std.Io.Cancelable!void {
     log_mod.info("[auth/copilot] device flow completed — authenticated", .{});
 }
 
-fn initiateCopilotAuth(allocator: Allocator, cfg: *const Config, provider_name: []const u8) AuthResult {
+fn initiateCopilotAuth(allocator: Allocator, lease: Lease, provider_name: []const u8) AuthResult {
+    const cfg = lease.config();
     // If a flow is already pending, return the in-progress codes
     const current = device_flow_state.status.load(.acquire);
     if (current == .pending) {
@@ -748,6 +874,7 @@ fn initiateCopilotAuth(allocator: Allocator, cfg: *const Config, provider_name: 
     const dc_len = @min(result.device_code.len, thread_args.device_code.len);
     @memcpy(thread_args.device_code[0..dc_len], result.device_code[0..dc_len]);
     thread_args.* = .{
+        .lease = lease.retain(),
         .provider_config = provider_config,
         .device_code = thread_args.device_code,
         .device_code_len = dc_len,
@@ -805,7 +932,7 @@ fn initiateSapAiCoreAuth(allocator: Allocator, cfg: *const Config, provider_name
 /// spin-wait for it to complete, then check the token cache.
 var hai_auth_in_progress: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
-fn initiateHaiAuth(allocator: Allocator, cfg: *const Config, provider_name: []const u8, options: AuthOptions) AuthResult {
+fn initiateHaiAuth(allocator: Allocator, cfg: *const Config, provider_name: []const u8) AuthResult {
     const provider_config = cfg.providers.getPtr(provider_name) orelse {
         return .{ .err = .{ .message = "Provider not configured" } };
     };
@@ -834,12 +961,12 @@ fn initiateHaiAuth(allocator: Allocator, cfg: *const Config, provider_name: []co
     };
     defer client.deinit();
 
-    // HAI requires browser-based OIDC login — this blocks until the user
-    // completes authentication in their browser (up to 120s timeout).
-    const access_token = client.browserAuthFlow(.{
-        .success_html = options.callback_success_html,
-        .error_html_template = options.callback_error_html,
-    }) catch {
+    // HAI requires an interactive OIDC login — this blocks until the consumer's
+    // authorizer returns the authorization code (up to 120s timeout).
+    const access_token = client.browserAuthFlow() catch |err| {
+        if (err == error.AuthorizerNotConfigured) {
+            return .{ .err = .{ .message = "No authorizer configured" } };
+        }
         return .{ .err = .{ .message = "Authentication failed" } };
     };
     allocator.free(access_token);
@@ -851,3 +978,172 @@ fn initiateHaiAuth(allocator: Allocator, cfg: *const Config, provider_name: []co
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+const testing = std.testing;
+const test_support = @import("test_support.zig");
+
+const cfg_v1 =
+    \\{"providers":{"openai":{"api_key":"k1"},"gone":{"api_key":"x"},"groq":{"api_key":"g1","compatible":"openai"}}}
+;
+const cfg_v2 =
+    \\{"providers":{"openai":{"api_key":"k1"},"groq":{"compatible":"openai","api_key":"g2"},"fresh":{"api_key":"f","compatible":"openai"}}}
+;
+
+fn apiKeyOf(cfg: *const Config, provider: []const u8) ?[]const u8 {
+    const p = cfg.providers.getPtr(provider) orelse return null;
+    return p.getString("api_key");
+}
+
+test "acquire returns the config given to set; clear drops it" {
+    var cfg = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer cfg.deinit();
+    set(&cfg);
+    defer clear();
+
+    const lease = acquire();
+    defer lease.release();
+    try testing.expect(lease.config() == &cfg);
+    try testing.expectEqualStrings("k1", apiKeyOf(lease.config(), "openai").?);
+}
+
+test "reload activates the new generation; leases keep the one they were taken on" {
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    const old_lease = acquire(); // e.g. a long streaming request
+    try reload(cfg_v2);
+    const new_lease = acquire();
+
+    // the running request still sees the old providers (and they are still valid memory)
+    try testing.expectEqual(@as(u32, 3), old_lease.config().providers.count());
+    try testing.expectEqualStrings("g1", apiKeyOf(old_lease.config(), "groq").?);
+    try testing.expect(apiKeyOf(old_lease.config(), "fresh") == null);
+
+    // new requests see the reloaded ones
+    try testing.expectEqual(@as(u32, 3), new_lease.config().providers.count());
+    try testing.expectEqualStrings("g2", apiKeyOf(new_lease.config(), "groq").?);
+    try testing.expectEqualStrings("f", apiKeyOf(new_lease.config(), "fresh").?);
+    try testing.expect(apiKeyOf(new_lease.config(), "gone") == null);
+
+    old_lease.release(); // last reference of the replaced generation: freed here (leak-checked)
+    new_lease.release();
+}
+
+test "a retained lease keeps a replaced generation alive for background work" {
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    try reload(cfg_v2); // owned generation A becomes current
+    const request = acquire();
+    const background = request.retain(); // e.g. the Copilot device-flow task
+    try reload(cfg_v1); // A is replaced
+    request.release(); // the request ends, the background task is still running
+
+    try testing.expectEqualStrings("g2", apiKeyOf(background.config(), "groq").?);
+    background.release(); // now A is freed
+}
+
+test "stage rejects unusable documents and leaves the current config untouched" {
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    try testing.expectError(error.InvalidJson, stage("{not json"));
+    try testing.expectError(error.InvalidConfigFormat, stage("{\"nope\":1}"));
+    try testing.expectError(error.InvalidConfigFormat, stage("[1,2]"));
+    try testing.expectError(error.InvalidConfigFormat, reload("{\"providers\":[]}"));
+
+    const lease = acquire();
+    defer lease.release();
+    try testing.expect(lease.config() == &base);
+}
+
+test "a discarded staged config is never activated and is freed" {
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    const staged = try stage(cfg_v2);
+    staged.discard();
+
+    const lease = acquire();
+    defer lease.release();
+    try testing.expect(lease.config() == &base);
+}
+
+test "commit drops cached model lists of changed, added and removed providers only" {
+    app_cache.init(testing.allocator);
+    defer app_cache.deinit();
+    try app_cache.put("models:openai", "[]"); // unchanged (only key order differs in v2? no: identical)
+    try app_cache.put("models:groq", "[]"); // api_key changed
+    try app_cache.put("models:gone", "[]"); // removed
+    try app_cache.put("models:fresh", "[]"); // added
+
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    try reload(cfg_v2);
+
+    try testing.expect(app_cache.contains("models:openai"));
+    try testing.expect(!app_cache.contains("models:groq"));
+    try testing.expect(!app_cache.contains("models:gone"));
+    try testing.expect(!app_cache.contains("models:fresh"));
+}
+
+test "jsonEql ignores object key order but not values" {
+    const alloc = testing.allocator;
+    const a = try std.json.parseFromSlice(std.json.Value, alloc, "{\"x\":1,\"y\":[true,null,\"s\"],\"z\":{\"k\":1.5}}", .{});
+    defer a.deinit();
+    const b = try std.json.parseFromSlice(std.json.Value, alloc, "{\"z\":{\"k\":1.5},\"y\":[true,null,\"s\"],\"x\":1}", .{});
+    defer b.deinit();
+    const c = try std.json.parseFromSlice(std.json.Value, alloc, "{\"z\":{\"k\":1.5},\"y\":[true,null,\"t\"],\"x\":1}", .{});
+    defer c.deinit();
+    try testing.expect(jsonEql(a.value, b.value));
+    try testing.expect(!jsonEql(a.value, c.value));
+}
+
+test "reloading while many threads hold and use leases is safe" {
+    var base = try test_support.parseConfig(testing.allocator, cfg_v1);
+    defer base.deinit();
+    set(&base);
+    defer clear();
+
+    const Worker = struct {
+        var stop = std.atomic.Value(bool).init(false);
+        var reads = std.atomic.Value(usize).init(0);
+
+        fn run() void {
+            while (!stop.load(.acquire)) {
+                const lease = acquire();
+                defer lease.release();
+                // touch provider data the way a request does, then hold the lease a bit
+                const key = apiKeyOf(lease.config(), "openai") orelse "";
+                std.mem.doNotOptimizeAway(key.len);
+                _ = reads.fetchAdd(1, .monotonic);
+                time.sleep(100 * std.time.ns_per_us);
+            }
+        }
+    };
+    Worker.stop.store(false, .release);
+    Worker.reads.store(0, .release);
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{});
+
+    for (0..60) |i| {
+        try reload(if (i % 2 == 0) cfg_v2 else cfg_v1);
+        time.sleep(1 * std.time.ns_per_ms);
+    }
+    Worker.stop.store(true, .release);
+    for (threads) |t| t.join();
+
+    try testing.expect(Worker.reads.load(.acquire) > 0);
+}

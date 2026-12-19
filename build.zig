@@ -76,14 +76,25 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    // Wrapper filesystem helpers (not part of core) for the test tooling
+    const fs_module = b.createModule(.{
+        .root_source_file = b.path("src/fs.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fs_module.addImport("zag-core", core_module);
+
     const recorder_module = b.createModule(.{
         .root_source_file = b.path("test/integration/recorder.zig"),
         .target = target,
         .optimize = optimize,
     });
     recorder_module.addImport("zag-core", core_module);
+    recorder_module.addImport("fs", fs_module);
     mock_upstream_module.addImport("recorder.zig", recorder_module);
     mock_upstream_module.addImport("zag-core", core_module);
+    mock_upstream_module.addImport("fs", fs_module);
 
     const mock_client_module = b.createModule(.{
         .root_source_file = b.path("test/integration/mock_client.zig"),
@@ -102,6 +113,7 @@ pub fn build(b: *std.Build) void {
     integration_main_module.addImport("mock_client.zig", mock_client_module);
     integration_main_module.addImport("mock_upstream.zig", mock_upstream_module);
     integration_main_module.addImport("zag-core", core_module);
+    integration_main_module.addImport("fs", fs_module);
 
     const integration_exe = b.addExecutable(.{
         .name = "integration-test",
@@ -117,6 +129,7 @@ pub fn build(b: *std.Build) void {
     });
     mock_upstream_exe_module.addImport("recorder.zig", recorder_module);
     mock_upstream_exe_module.addImport("zag-core", core_module);
+    mock_upstream_exe_module.addImport("fs", fs_module);
 
     const mock_upstream_exe = b.addExecutable(.{
         .name = "mock-upstream",
@@ -127,8 +140,38 @@ pub fn build(b: *std.Build) void {
     const run_integration_exe = b.addRunArtifact(integration_exe);
     run_integration_exe.step.dependOn(b.getInstallStep());
 
-    const run_integration_step = b.step("test", "Run full integration test suite");
+    const run_integration_step = b.step("test-integration", "Run full integration test suite");
     run_integration_step.dependOn(&run_integration_exe.step);
+
+    // Unit tests — core library (zag-core) and wrapper modules
+    const core_unit_tests = b.addTest(.{ .root_module = core_module });
+    const run_core_unit_tests = b.addRunArtifact(core_unit_tests);
+
+    const wrapper_unit_module = b.createModule(.{
+        .root_source_file = b.path("src/unit_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    wrapper_unit_module.addOptions("build_options", build_options);
+    wrapper_unit_module.addImport("zag-core", core_module);
+    const wrapper_unit_tests = b.addTest(.{ .root_module = wrapper_unit_module });
+    const run_wrapper_unit_tests = b.addRunArtifact(wrapper_unit_tests);
+
+    const unit_step = b.step("test-unit", "Run unit tests (core + wrapper)");
+    unit_step.dependOn(&run_core_unit_tests.step);
+    unit_step.dependOn(&run_wrapper_unit_tests.step);
+
+    // Guard: core never touches the filesystem (persistence belongs to the consumer)
+    const check_core_fs = b.addSystemCommand(&.{ "sh", "scripts/check-core-fs.sh" });
+    const check_core_fs_step = b.step("check-core-fs", "Fail if src/core touches the filesystem");
+    check_core_fs_step.dependOn(&check_core_fs.step);
+
+    // `zig build test` runs the guard and unit tests first, then the integration suite.
+    const test_step = b.step("test", "Run unit tests and the full integration suite");
+    test_step.dependOn(check_core_fs_step);
+    test_step.dependOn(unit_step);
+    test_step.dependOn(run_integration_step);
 
     // Debug build of executable
     const debug_exe = b.addExecutable(.{

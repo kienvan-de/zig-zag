@@ -13,9 +13,9 @@
 // limitations under the License.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const core = @import("zag-core");
-const env = core.env;
 const core_config = core.config;
 const log = core.log;
 const token_cache = core.cache;
@@ -27,6 +27,11 @@ const provider = core.provider;
 const pricing = core.pricing;
 const smart_routing = core.smart_routing;
 const app_config = @import("config.zig");
+const metrics_file = @import("metrics.zig");
+const copilot_file = @import("copilot.zig");
+const curl_transport = @import("curl.zig");
+const auth_callback = @import("auth_callback.zig");
+const process_stats = @import("process_stats.zig");
 const server = @import("server.zig");
 
 const version = build_options.version;
@@ -72,7 +77,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer token_cache.deinit();
 
     // Resolve config file path: env var ZIG_ZAG_CONFIG, or OS default
-    const config_path = resolveConfigPath();
+    const config_path = try app_config.initConfigPath();
+
+    // Register file-backed persistence for core state (core itself never touches files)
+    app_config.installRoutingStore();
+    metrics_file.install();
+    copilot_file.install();
+    curl_transport.install();
+    auth_callback.install();
+    process_stats.install();
 
     // Load full application config (wrapper + core sections)
     var cfg = try app_config.AppConfig.loadFromFile(allocator, config_path);
@@ -102,12 +115,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // the macOS app shows correct stats before the first request arrives.
     utils.checkBudgetPeriodOnStartup(&cfg.core);
 
-    // Set global config singleton + config file path for core module access
-    core_config.set(&cfg.core, config_path);
+    // Set global config singleton for core module access
+    core_config.set(&cfg.core);
 
     // Initialize smart routing from config
     {
-        const raw = core_config.readRaw(allocator) catch null;
+        const raw = app_config.readRaw(allocator) catch null;
         if (raw) |r| {
             defer allocator.free(r);
             smart_routing.init(allocator, r);
@@ -121,18 +134,4 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Start the HTTP server
     try server.start(allocator, &cfg);
-}
-
-// ============================================================================
-// Config path resolution — wrapper responsibility (not in core)
-// ============================================================================
-
-const builtin = @import("builtin");
-
-var resolved_path_buf: [core.fs.max_path_bytes]u8 = undefined;
-
-/// Resolve config file path: $ZIG_ZAG_CONFIG env var, or OS-specific default.
-fn resolveConfigPath() []const u8 {
-    if (env.get("ZIG_ZAG_CONFIG")) |env_path| return env_path;
-    return core.fs.zigZagDataPath(&resolved_path_buf, "config.json") orelse "config.json";
 }

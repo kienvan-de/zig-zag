@@ -42,9 +42,21 @@ run-dev:
 
 # === Test ===
 
-# Run all tests
+# Run all tests (guard + unit + integration)
 test:
     zig build test
+
+# Run unit tests only (core + wrapper)
+test-unit:
+    zig build test-unit --summary all
+
+# Run integration tests only
+test-integration:
+    zig build test-integration
+
+# Fail if src/core touches the filesystem (persistence belongs to the consumer)
+check-core-fs:
+    ./scripts/check-core-fs.sh
 
 # === macOS App ===
 

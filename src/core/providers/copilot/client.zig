@@ -15,17 +15,15 @@
 //! GitHub Copilot Provider Client
 //!
 //! Client for GitHub Copilot API with two-layer token management:
-//! 1. GitHub OAuth token (long-lived, from ~/.config/github-copilot/apps.json or device flow)
+//! 1. GitHub OAuth token (long-lived, from the consumer-supplied `TokenStore` or device flow)
 //! 2. Copilot API token (short-lived ~30min, exchanged from OAuth token)
 //!
 //! Copilot API is OpenAI-compatible, so this client follows the HAI pattern:
 //! only client.zig needed, reuses OpenAI types and transformer.
 
 const std = @import("std");
-const fs = @import("../../fs.zig");
 const time = @import("../../time.zig");
 const Allocator = std.mem.Allocator;
-const env = @import("../../env.zig");
 const OpenAIResponses = @import("../openai/responses_types.zig");
 const Anthropic = @import("../anthropic/types.zig");
 const OpenAIChat = @import("../openai/chat_types.zig");
@@ -38,6 +36,7 @@ const app_cache = @import("../../cache/app_cache.zig");
 const uri_mod = std.Uri;
 const model_router = @import("../model_router.zig");
 const client_headers = @import("../client_headers.zig");
+const token_store = @import("store.zig");
 
 // ============================================================================
 // Comptime request routing helpers
@@ -231,79 +230,29 @@ pub const CopilotClient = struct {
     }
 
     // ========================================================================
-    // Task 1.2: Read GitHub OAuth Token from apps.json
+    // Task 1.2: Read GitHub OAuth Token from the consumer-supplied store
     // ========================================================================
 
-    /// Read GitHub OAuth token from ~/.config/github-copilot/apps.json
-    /// Looks for key "github.com:<client_id>" -> oauth_token
+    /// Read the GitHub OAuth token for this client from the registered `TokenStore`.
+    /// Returns `error.TokenNotFound` when no store is registered or it has no token.
     /// Returns duplicated token string (caller must free)
     fn readGitHubToken(self: *CopilotClient) ![]const u8 {
-        var path_buf: [fs.max_path_bytes]u8 = undefined;
-        const apps_path = fs.vendorConfigPath(&path_buf, "github-copilot", "apps.json") orelse {
-            log.err("[Copilot] Could not resolve apps.json path (HOME/APPDATA not set)", .{});
-            return error.HomeNotFound;
-        };
-
-        // Read file
-        const file = fs.cwd().openFile(apps_path, .{}) catch |err| {
-            log.err("[Copilot] Failed to open {s}: {}", .{ apps_path, err });
-            return error.TokenFileNotFound;
-        };
-        defer file.close();
-
-        const content = file.readToEndAlloc(self.allocator, 1024 * 1024) catch |err| {
-            log.err("[Copilot] Failed to read apps.json: {}", .{err});
-            return error.TokenFileReadError;
-        };
-        defer self.allocator.free(content);
-
-        // Parse JSON
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            content,
-            .{},
-        ) catch |err| {
-            log.err("[Copilot] Failed to parse apps.json: {}", .{err});
-            return error.InvalidTokenFile;
-        };
-        defer parsed.deinit();
-
-        if (parsed.value != .object) {
-            log.err("[Copilot] apps.json is not a JSON object", .{});
-            return error.InvalidTokenFile;
-        }
-
-        // Look up key "github.com:<client_id>"
-        var key_buf: [256]u8 = undefined;
-        const lookup_key = std.fmt.bufPrint(
-            &key_buf,
-            "github.com:{s}",
-            .{self.client_id},
-        ) catch return error.PathTooLong;
-
-        const entry = parsed.value.object.get(lookup_key) orelse {
-            log.err("[Copilot] No entry for '{s}' in apps.json", .{lookup_key});
+        const store = token_store.getTokenStore() orelse {
+            log.debug("[Copilot] No token store registered — OAuth token is not persisted", .{});
             return error.TokenNotFound;
         };
 
-        if (entry != .object) {
-            log.err("[Copilot] Entry for '{s}' is not an object", .{lookup_key});
-            return error.InvalidTokenFile;
-        }
-
-        const oauth_token_value = entry.object.get("oauth_token") orelse {
-            log.err("[Copilot] No 'oauth_token' field in entry for '{s}'", .{lookup_key});
+        const maybe_token = store.load(self.allocator, self.client_id) catch |err| {
+            log.err("[Copilot] Token store failed to load OAuth token: {}", .{err});
+            return err;
+        };
+        const token = maybe_token orelse {
+            log.debug("[Copilot] No stored OAuth token for client '{s}'", .{self.client_id});
             return error.TokenNotFound;
         };
 
-        if (oauth_token_value != .string) {
-            log.err("[Copilot] 'oauth_token' is not a string", .{});
-            return error.InvalidTokenFile;
-        }
-
-        log.debug("[Copilot] Read OAuth token from apps.json for '{s}'", .{lookup_key});
-        return self.allocator.dupe(u8, oauth_token_value.string);
+        log.debug("[Copilot] Read OAuth token from token store for client '{s}'", .{self.client_id});
+        return token;
     }
 
     // ========================================================================
@@ -344,7 +293,7 @@ pub const CopilotClient = struct {
         };
     }
 
-    /// Complete GitHub Device Flow — poll for token, save to apps.json, cache.
+    /// Complete GitHub Device Flow — poll for token, save to the token store, cache.
     /// This is the blocking part that should run in a background thread when
     /// called from the config handler.
     pub fn completeDeviceFlow(
@@ -372,9 +321,9 @@ pub const CopilotClient = struct {
 
         log.info("[Copilot] Device flow poll completed — got token", .{});
 
-        // Save to apps.json (best-effort)
-        self.saveTokenToAppsJson(token_response.access_token) catch |err| {
-            log.warn("[Copilot] Failed to save token to apps.json: {}", .{err});
+        // Persist via the token store (best-effort)
+        self.saveOAuthToken(token_response.access_token) catch |err| {
+            log.warn("[Copilot] Failed to save OAuth token: {}", .{err});
         };
 
         // Cache the token (expires_in from token response, default 8h for Copilot if zero)
@@ -382,77 +331,14 @@ pub const CopilotClient = struct {
         try self.oauth.cacheTokens(token_response.access_token, token_response.refresh_token, expires_in_secs);
     }
 
-    /// Save OAuth token to ~/.config/github-copilot/apps.json
-    /// Read-modify-write: preserves other entries in the file.
-    /// Uses an arena allocator internally so all temporary JSON work is freed in one shot.
-    fn saveTokenToAppsJson(self: *CopilotClient, access_token: []const u8) !void {
-        var dir_buf: [fs.max_path_bytes]u8 = undefined;
-        const dir_path = fs.vendorConfigDir(&dir_buf, "github-copilot") orelse return error.HomeNotFound;
-
-        var path_buf: [fs.max_path_bytes]u8 = undefined;
-        const apps_path = fs.vendorConfigPath(&path_buf, "github-copilot", "apps.json") orelse return error.HomeNotFound;
-
-        // Ensure directory exists
-        fs.cwd().makePath(dir_path) catch |err| {
-            log.err("[Copilot] Failed to create directory {s}: {}", .{ dir_path, err });
-            return error.FileWriteError;
+    /// Hand the OAuth token to the registered `TokenStore` (no-op without one).
+    fn saveOAuthToken(self: *CopilotClient, access_token: []const u8) !void {
+        const store = token_store.getTokenStore() orelse {
+            log.debug("[Copilot] No token store registered — OAuth token kept in memory only", .{});
+            return;
         };
-
-        // Use an arena for all temporary JSON allocations (parse tree + new entries + serialization)
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        // Read existing file or start with empty object
-        var root = std.json.Value{ .object = std.json.ObjectMap{} };
-
-        if (fs.cwd().openFile(apps_path, .{})) |file| {
-            defer file.close();
-            if (file.readToEndAlloc(alloc, 1024 * 1024)) |content| {
-                if (std.json.parseFromSlice(std.json.Value, alloc, content, .{})) |parsed| {
-                    if (parsed.value == .object) {
-                        root = parsed.value;
-                    }
-                } else |_| {}
-            } else |_| {}
-        } else |_| {}
-
-        // Build lookup key
-        var key_buf: [256]u8 = undefined;
-        const lookup_key = std.fmt.bufPrint(
-            &key_buf,
-            "github.com:{s}",
-            .{self.client_id},
-        ) catch return error.PathTooLong;
-
-        // Build the entry value as JSON
-        const key_dupe = try alloc.dupe(u8, lookup_key);
-        var entry_obj = std.json.ObjectMap{};
-        try entry_obj.put(alloc, "oauth_token", std.json.Value{ .string = access_token });
-        try entry_obj.put(alloc, "githubAppId", std.json.Value{ .string = self.client_id });
-        try root.object.put(alloc, key_dupe, std.json.Value{ .object = entry_obj });
-
-        // Serialize to buffer
-        var json_buf = std.ArrayList(u8).empty;
-        defer json_buf.deinit(alloc);
-        json_buf.print(alloc, "{f}", .{std.json.fmt(root, .{ .whitespace = .indent_2 })}) catch |err| {
-            log.err("[Copilot] Failed to serialize apps.json: {}", .{err});
-            return error.FileWriteError;
-        };
-
-        // Write back
-        const out_file = fs.cwd().createFile(apps_path, .{}) catch |err| {
-            log.err("[Copilot] Failed to write {s}: {}", .{ apps_path, err });
-            return error.FileWriteError;
-        };
-        defer out_file.close();
-
-        out_file.writeAll(json_buf.items) catch |err| {
-            log.err("[Copilot] Failed to write apps.json content: {}", .{err});
-            return error.FileWriteError;
-        };
-
-        log.info("[Copilot] Saved OAuth token to {s}", .{apps_path});
+        try store.save(self.allocator, self.client_id, access_token);
+        log.info("[Copilot] Saved OAuth token for client '{s}'", .{self.client_id});
     }
 
     // ========================================================================
@@ -465,7 +351,7 @@ pub const CopilotClient = struct {
     /// 1. token_cache hit? -> restore api_base, return token
     /// 2. Acquire fetch lock (thundering herd protection)
     /// 3. Double-check token_cache after lock
-    /// 4. readGitHubToken() from apps.json; if not found -> deviceFlow()
+    /// 4. readGitHubToken() from the token store; if not found -> deviceFlow()
     /// 5. fetchCopilotToken() -> caches token + api_base
     /// 6. Return api_token
     pub fn getAccessToken(self: *CopilotClient) ![]const u8 {
@@ -496,9 +382,9 @@ pub const CopilotClient = struct {
             return token;
         }
 
-        // 4. Fetch fresh — read GitHub OAuth token from apps.json
+        // 4. Fetch fresh — read GitHub OAuth token from the token store
         const oauth_token = self.readGitHubToken() catch |err| {
-            if (err == error.TokenFileNotFound or err == error.TokenNotFound) {
+            if (err == error.TokenNotFound) {
                 log.warn("[Copilot] No saved token — authenticate via POST /v1/config/copilot/auth", .{});
                 return error.AuthRequired;
             }
@@ -787,8 +673,8 @@ pub const CopilotClient = struct {
 
     /// Check authentication status without making API calls.
     /// - authenticated: valid token in cache
-    /// - configured: apps.json has an entry (token may need exchange)
-    /// - unauthenticated: no token, no apps.json entry
+    /// - configured: the token store has an OAuth token (token may need exchange)
+    /// - unauthenticated: no cached token and nothing in the token store
     pub fn authStatus(self: *CopilotClient) AuthStatus {
         // 1. In-memory token cache hit → authenticated
         if (self.oauth.getCachedToken()) |token| {
@@ -797,9 +683,9 @@ pub const CopilotClient = struct {
             return .authenticated;
         }
 
-        // 2. apps.json has entry → configured
-        if (self.appsJsonHasEntry()) {
-            log.debug("[Copilot] authStatus: configured (apps.json entry)", .{});
+        // 2. Token store has an OAuth token → configured
+        if (self.hasStoredToken()) {
+            log.debug("[Copilot] authStatus: configured (stored OAuth token)", .{});
             return .configured;
         }
 
@@ -808,89 +694,28 @@ pub const CopilotClient = struct {
         return .unauthenticated;
     }
 
-    /// Revoke authentication: clear token cache + remove apps.json entry.
+    /// Revoke authentication: clear token cache + delete the stored OAuth token.
     pub fn revokeAuth(self: *CopilotClient) void {
         // Clear in-memory token cache
         self.oauth.clearCache();
         log.info("[Copilot] revokeAuth: cleared token_cache", .{});
 
-        // Remove apps.json entry (best-effort)
-        self.removeAppsJsonEntry() catch |err| {
-            log.warn("[Copilot] revokeAuth: failed to remove apps.json entry: {}", .{err});
-        };
-    }
-
-    /// Check if apps.json contains an entry for this client_id.
-    fn appsJsonHasEntry(self: *CopilotClient) bool {
-        var path_buf: [fs.max_path_bytes]u8 = undefined;
-        const apps_path = fs.vendorConfigPath(&path_buf, "github-copilot", "apps.json") orelse return false;
-
-        const file = fs.cwd().openFile(apps_path, .{}) catch return false;
-        defer file.close();
-
-        const content = file.readToEndAlloc(self.allocator, 1024 * 1024) catch return false;
-        defer self.allocator.free(content);
-
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, content, .{}) catch return false;
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return false;
-
-        var key_buf: [256]u8 = undefined;
-        const lookup_key = std.fmt.bufPrint(&key_buf, "github.com:{s}", .{self.client_id}) catch return false;
-
-        const entry = parsed.value.object.get(lookup_key) orelse return false;
-        if (entry != .object) return false;
-        return entry.object.get("oauth_token") != null;
-    }
-
-    /// Remove this client's entry from apps.json.
-    fn removeAppsJsonEntry(self: *CopilotClient) !void {
-        var path_buf: [fs.max_path_bytes]u8 = undefined;
-        const apps_path = fs.vendorConfigPath(&path_buf, "github-copilot", "apps.json") orelse return error.HomeNotFound;
-
-        const file = fs.cwd().openFile(apps_path, .{}) catch return; // not an error if missing
-        const content = file.readToEndAlloc(self.allocator, 1024 * 1024) catch {
-            file.close();
+        // Delete the stored OAuth token (best-effort)
+        const store = token_store.getTokenStore() orelse return;
+        store.delete(self.allocator, self.client_id) catch |err| {
+            log.warn("[Copilot] revokeAuth: failed to delete stored OAuth token: {}", .{err});
             return;
         };
-        file.close();
-        defer self.allocator.free(content);
+        log.info("[Copilot] revokeAuth: deleted stored OAuth token for client '{s}'", .{self.client_id});
+    }
 
-        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, content, .{}) catch return;
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return;
-
-        var key_buf: [256]u8 = undefined;
-        const lookup_key = std.fmt.bufPrint(&key_buf, "github.com:{s}", .{self.client_id}) catch return;
-
-        // Rebuild object without the entry
-        var new_obj = std.json.ObjectMap{};
-        defer new_obj.deinit(self.allocator);
-        var it = parsed.value.object.iterator();
-        while (it.next()) |kv| {
-            if (!std.mem.eql(u8, kv.key_ptr.*, lookup_key)) {
-                try new_obj.put(self.allocator, kv.key_ptr.*, kv.value_ptr.*);
-            }
-        }
-
-        var buf = std.ArrayList(u8).empty;
-        defer buf.deinit(self.allocator);
-        const new_val = std.json.Value{ .object = new_obj };
-        buf.print(self.allocator, "{f}", .{std.json.fmt(new_val, .{ .whitespace = .indent_2 })}) catch |err| {
-            log.err("[Copilot] failed to serialize apps.json: {}", .{err});
-            return error.FileWriteError;
-        };
-
-        const out = fs.cwd().createFile(apps_path, .{ .truncate = true }) catch |err| {
-            log.err("[Copilot] Failed to write {s}: {}", .{ apps_path, err });
-            return error.FileWriteError;
-        };
-        defer out.close();
-        try out.writeAll(buf.items);
-
-        log.info("[Copilot] removed apps.json entry for '{s}'", .{lookup_key});
+    /// Check whether the token store holds an OAuth token for this client_id.
+    fn hasStoredToken(self: *CopilotClient) bool {
+        const store = token_store.getTokenStore() orelse return false;
+        const token = store.load(self.allocator, self.client_id) catch return false;
+        const t = token orelse return false;
+        self.allocator.free(t);
+        return true;
     }
 
     pub fn deinit(self: *CopilotClient) void {
@@ -898,3 +723,132 @@ pub const CopilotClient = struct {
         self.client.deinit();
     }
 };
+
+// ============================================================================
+// Tests — token persistence goes through the consumer-supplied TokenStore
+// ============================================================================
+
+const testing = std.testing;
+const token_cache_mod = @import("../../cache/token_cache.zig");
+
+/// In-memory TokenStore: records every call and holds one token.
+const FakeTokenStore = struct {
+    var token: [64]u8 = undefined;
+    var token_len: ?usize = null;
+    var saved_client_id: [64]u8 = undefined;
+    var saved_client_id_len: usize = 0;
+    var save_calls: usize = 0;
+    var delete_calls: usize = 0;
+    var fail_all: bool = false;
+
+    fn reset() void {
+        token_len = null;
+        saved_client_id_len = 0;
+        save_calls = 0;
+        delete_calls = 0;
+        fail_all = false;
+    }
+
+    fn load(allocator: Allocator, client_id: []const u8) anyerror!?[]u8 {
+        _ = client_id;
+        if (fail_all) return error.StoreDown;
+        const n = token_len orelse return null;
+        return try allocator.dupe(u8, token[0..n]);
+    }
+
+    fn save(_: Allocator, client_id: []const u8, t: []const u8) anyerror!void {
+        if (fail_all) return error.StoreDown;
+        @memcpy(token[0..t.len], t);
+        token_len = t.len;
+        @memcpy(saved_client_id[0..client_id.len], client_id);
+        saved_client_id_len = client_id.len;
+        save_calls += 1;
+    }
+
+    fn delete(_: Allocator, _: []const u8) anyerror!void {
+        if (fail_all) return error.StoreDown;
+        token_len = null;
+        delete_calls += 1;
+    }
+
+    const store = token_store.TokenStore{ .load = load, .save = save, .delete = delete };
+};
+
+fn testClient(cfg: *const config_mod.ProviderConfig) !CopilotClient {
+    return CopilotClient.init(testing.allocator, cfg);
+}
+
+test "without a token store the OAuth token is not persisted" {
+    token_cache_mod.init(testing.allocator);
+    defer token_cache_mod.deinit();
+    token_store.setTokenStore(null);
+
+    const cfg = config_mod.ProviderConfig{
+        .allocator = testing.allocator,
+        .name = "copilot",
+        .raw = .{ .object = std.json.ObjectMap{} },
+    };
+    var client = try testClient(&cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.TokenNotFound, client.readGitHubToken());
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+    try client.saveOAuthToken("tok"); // no-op, not an error
+    client.revokeAuth(); // no-op, must not crash
+}
+
+test "OAuth token round-trips through the token store; client_id is the key" {
+    token_cache_mod.init(testing.allocator);
+    defer token_cache_mod.deinit();
+    FakeTokenStore.reset();
+    token_store.setTokenStore(&FakeTokenStore.store);
+    defer token_store.setTokenStore(null);
+
+    var obj = std.json.ObjectMap{};
+    defer obj.deinit(testing.allocator);
+    try obj.put(testing.allocator, "client_id", .{ .string = "Iv1.test" });
+    const cfg = config_mod.ProviderConfig{
+        .allocator = testing.allocator,
+        .name = "copilot",
+        .raw = .{ .object = obj },
+    };
+    var client = try testClient(&cfg);
+    defer client.deinit();
+
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+
+    try client.saveOAuthToken("gho_secret");
+    try testing.expectEqual(@as(usize, 1), FakeTokenStore.save_calls);
+    try testing.expectEqualStrings("Iv1.test", FakeTokenStore.saved_client_id[0..FakeTokenStore.saved_client_id_len]);
+
+    try testing.expectEqual(AuthStatus.configured, client.authStatus());
+    const t = try client.readGitHubToken();
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("gho_secret", t);
+
+    client.revokeAuth();
+    try testing.expectEqual(@as(usize, 1), FakeTokenStore.delete_calls);
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+    try testing.expectError(error.TokenNotFound, client.readGitHubToken());
+}
+
+test "a failing token store surfaces on save but never crashes status/revoke" {
+    token_cache_mod.init(testing.allocator);
+    defer token_cache_mod.deinit();
+    FakeTokenStore.reset();
+    FakeTokenStore.fail_all = true;
+    token_store.setTokenStore(&FakeTokenStore.store);
+    defer token_store.setTokenStore(null);
+
+    const cfg = config_mod.ProviderConfig{
+        .allocator = testing.allocator,
+        .name = "copilot",
+        .raw = .{ .object = std.json.ObjectMap{} },
+    };
+    var client = try testClient(&cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.StoreDown, client.saveOAuthToken("tok"));
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+    client.revokeAuth();
+}

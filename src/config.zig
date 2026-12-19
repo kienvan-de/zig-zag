@@ -14,6 +14,12 @@
 
 //! Wrapper-level application configuration.
 //!
+//! Everything about the `config.json` *file* lives here — core knows nothing
+//! about it:
+//! - location: `initConfigPath()` (`$ZIG_ZAG_CONFIG` or the OS default)
+//! - reading / writing the raw document: `readRaw()` / `writeRaw()`
+//! - persisting the smart-routing position into it: `installRoutingStore()`
+//!
 //! Parses the full `config.json` and splits it into:
 //! - `core` — providers, cost controls (passed to `zag-core`)
 //! - `log` — logging settings (level, file, rotation, buffering)
@@ -24,6 +30,9 @@ const std = @import("std");
 const core = @import("zag-core");
 const core_config = core.config;
 const log_facade = core.log;
+const env = @import("env.zig");
+const fs = @import("fs.zig");
+const smart_routing = core.smart_routing;
 const log_impl = @import("log.zig");
 const LogConfig = log_impl.LogConfig;
 const LogOutput = log_impl.LogOutput;
@@ -37,7 +46,7 @@ const LogOutput = log_impl.LogOutput;
 /// ```
 /// var app = try AppConfig.loadFromFile(allocator, path);
 /// defer app.deinit();
-/// core_config.set(&app.core, path);
+/// core_config.set(&app.core);
 /// ```
 pub const AppConfig = struct {
     core: core_config.Config,
@@ -52,14 +61,11 @@ pub const AppConfig = struct {
     /// `core.config.Config.parseFromJson`.  Wrapper sections (logging, server,
     /// statistics) are parsed here.
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !AppConfig {
-        const file = core.fs.cwd().openFile(path, .{}) catch |err| {
+        const file_content = fs.cwd().readFileAlloc(allocator, path, max_config_bytes) catch |err| {
             log_facade.err("Failed to open config file: {s}", .{path});
             log_facade.err("Error: {}", .{err});
             return err;
         };
-        defer file.close();
-
-        const file_content = try file.readToEndAlloc(allocator, 1024 * 1024); // 1MB max
         defer allocator.free(file_content);
 
         const parsed = try std.json.parseFromSlice(
@@ -100,6 +106,166 @@ pub const AppConfig = struct {
         self.core.deinit();
     }
 };
+
+// ============================================================================
+// Config file — location, raw read/write
+// ============================================================================
+
+/// Maximum size of `config.json` we are willing to read.
+const max_config_bytes = 1024 * 1024; // 1 MB
+
+/// Stored location of the config file (set by `initConfigPath` / `setConfigPath`).
+var config_path_buf: [fs.max_path_bytes]u8 = undefined;
+var config_path_len: usize = 0;
+
+/// Fallback buffer for the OS-default path.
+var default_path_buf: [fs.max_path_bytes]u8 = undefined;
+
+/// Serializes every read-modify-write of the config file: user saves
+/// (`writeRaw`) and routing-state saves cannot interleave.
+var config_file_mutex: core.sync.Mutex = .{};
+
+/// Resolve the config file path (`$ZIG_ZAG_CONFIG`, or the OS-specific default)
+/// without storing it.
+fn resolveConfigPath() []const u8 {
+    if (env.get("ZIG_ZAG_CONFIG")) |env_path| return env_path;
+    return fs.zigZagDataPath(&default_path_buf, "config.json") orelse "config.json";
+}
+
+/// Resolve the config file path, remember it for `readRaw` / `writeRaw` and
+/// return it. Call once at startup, before `AppConfig.loadFromFile`.
+pub fn initConfigPath() error{PathTooLong}![]const u8 {
+    const path = resolveConfigPath();
+    try setConfigPath(path);
+    return configPath().?;
+}
+
+/// Remember `path` as the config file location (copied).
+pub fn setConfigPath(path: []const u8) error{PathTooLong}!void {
+    if (path.len > config_path_buf.len) return error.PathTooLong;
+    @memcpy(config_path_buf[0..path.len], path);
+    config_path_len = path.len;
+}
+
+/// The stored config file path, or null if `initConfigPath` was never called.
+pub fn configPath() ?[]const u8 {
+    if (config_path_len == 0) return null;
+    return config_path_buf[0..config_path_len];
+}
+
+/// Read the raw config file as an unprocessed byte slice.
+///
+/// The caller **owns** the returned slice and must free it with `allocator`.
+/// Maximum file size: 1 MB. Fails with `error.ConfigPathNotSet` before
+/// `initConfigPath` / `setConfigPath`.
+pub fn readRaw(allocator: std.mem.Allocator) ![]const u8 {
+    config_file_mutex.lock();
+    defer config_file_mutex.unlock();
+    return readRawLocked(allocator);
+}
+
+/// Atomically write raw JSON bytes to the config file.
+///
+/// 1. **Validates** that `json` is syntactically valid JSON — refuses to
+///    write malformed data (returns `error.InvalidConfigFormat`).
+/// 2. Writes to a temporary `.tmp` sibling file and renames it over the config
+///    file, so readers never observe a partially-written file, even on crash.
+pub fn writeRaw(allocator: std.mem.Allocator, json: []const u8) !void {
+    // Validate JSON first — refuse to write garbage
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch {
+        return error.InvalidConfigFormat;
+    };
+    parsed.deinit();
+
+    config_file_mutex.lock();
+    defer config_file_mutex.unlock();
+    return writeRawLocked(json);
+}
+
+fn readRawLocked(allocator: std.mem.Allocator) ![]const u8 {
+    const path = configPath() orelse return error.ConfigPathNotSet;
+    return fs.cwd().readFileAlloc(allocator, path, max_config_bytes) catch |err| {
+        log_facade.err("readRaw: failed to read config file: {s}", .{path});
+        return err;
+    };
+}
+
+fn writeRawLocked(json: []const u8) !void {
+    const path = configPath() orelse return error.ConfigPathNotSet;
+    fs.atomicWriteFile(path, json) catch |err| {
+        log_facade.err("writeRaw: failed to write {s}: {}", .{ path, err });
+        return err;
+    };
+    log_facade.info("Config written to {s} ({d} bytes)", .{ path, json.len });
+}
+
+// ============================================================================
+// Smart-routing position — persisted inside config.json
+// ============================================================================
+
+/// Store handed to core: the routing position lives in the `current_model`
+/// field of each `smart_routing` entry of `config.json`.
+const routing_store = smart_routing.Store{ .save = saveRoutingState };
+
+/// Register the config file as the persistence target for smart-routing state.
+pub fn installRoutingStore() void {
+    smart_routing.setStore(&routing_store);
+}
+
+/// Read-patch-write `config.json`, updating `current_model` of each group.
+fn saveRoutingState(
+    allocator: std.mem.Allocator,
+    groups: []const smart_routing.RoutingState,
+) anyerror!void {
+    config_file_mutex.lock();
+    defer config_file_mutex.unlock();
+
+    const raw = readRawLocked(allocator) catch |err| {
+        log_facade.err("[smart_routing] persist: failed to read config: {}", .{err});
+        return err;
+    };
+    defer allocator.free(raw);
+
+    const patched = patchCurrentModels(allocator, raw, groups) catch |err| {
+        log_facade.err("[smart_routing] persist: failed to patch JSON: {}", .{err});
+        return err;
+    };
+    defer allocator.free(patched);
+
+    writeRawLocked(patched) catch |err| {
+        log_facade.err("[smart_routing] persist: failed to write config: {}", .{err});
+        return err;
+    };
+}
+
+/// Patch the "current_model" field in each smart_routing array entry.
+/// Re-serialises the whole document (2-space indent); entries are matched to
+/// `groups` by position. Non-object entries are left untouched.
+fn patchCurrentModels(
+    allocator: std.mem.Allocator,
+    raw_json: []const u8,
+    groups: []const smart_routing.RoutingState,
+) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidConfigFormat;
+
+    const sr_value = parsed.value.object.get("smart_routing") orelse return error.InvalidConfigFormat;
+    if (sr_value != .array) return error.InvalidConfigFormat;
+
+    const items = sr_value.array.items;
+    const count = @min(items.len, groups.len);
+    for (0..count) |i| {
+        if (items[i] != .object) continue;
+        try items[i].object.put(allocator, "current_model", std.json.Value{ .string = groups[i].current_model });
+    }
+
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try buf.print(allocator, "{f}", .{std.json.fmt(parsed.value, .{ .whitespace = .indent_2 })});
+    return buf.toOwnedSlice(allocator);
+}
 
 // ============================================================================
 // Server config — HTTP wrapper only
@@ -219,4 +385,153 @@ fn parseStatisticsConfig(root_obj: std.json.ObjectMap) StatisticsConfig {
     }
 
     return cfg;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const testing = std.testing;
+
+fn testConfigFile(buf: []u8, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "/tmp/zag-config-test-{d}-{s}", .{ std.c.getpid(), name });
+}
+
+fn removeTestFiles(path: []const u8) void {
+    fs.cwd().deleteFile(path) catch {};
+    var tmp_buf: [fs.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path})) |tmp| fs.cwd().deleteFile(tmp) catch {} else |_| {}
+}
+
+fn clearConfigPathForTest() void {
+    config_path_len = 0;
+}
+
+test "patchCurrentModels adds current_model by position and keeps the rest" {
+    const raw =
+        \\{"smart_routing":[{"name":"g","main_model":"a"},7,{"name":"h","current_model":"old"}],"other":1}
+    ;
+    const groups = [_]smart_routing.RoutingState{
+        .{ .name = "g", .current_model = "b" },
+        .{ .name = "", .current_model = "" },
+        .{ .name = "h", .current_model = "new" },
+    };
+    const out = try patchCurrentModels(testing.allocator, raw, &groups);
+    defer testing.allocator.free(out);
+
+    try testing.expectEqualStrings(
+        \\{
+        \\  "smart_routing": [
+        \\    {
+        \\      "name": "g",
+        \\      "main_model": "a",
+        \\      "current_model": "b"
+        \\    },
+        \\    7,
+        \\    {
+        \\      "name": "h",
+        \\      "current_model": "new"
+        \\    }
+        \\  ],
+        \\  "other": 1
+        \\}
+    , out);
+}
+
+test "patchCurrentModels rejects documents without a smart_routing array" {
+    const groups = [_]smart_routing.RoutingState{};
+    try testing.expectError(error.InvalidConfigFormat, patchCurrentModels(testing.allocator, "{\"a\":1}", &groups));
+    try testing.expectError(error.InvalidConfigFormat, patchCurrentModels(testing.allocator, "[1]", &groups));
+}
+
+test "readRaw/writeRaw round-trip, reject invalid JSON, leave no temp file" {
+    var path_buf: [fs.max_path_bytes]u8 = undefined;
+    const path = try testConfigFile(&path_buf, "raw.json");
+    defer removeTestFiles(path);
+    defer clearConfigPathForTest();
+    try setConfigPath(path);
+
+    try writeRaw(testing.allocator, "{\"providers\":{}}");
+    const raw = try readRaw(testing.allocator);
+    defer testing.allocator.free(raw);
+    try testing.expectEqualStrings("{\"providers\":{}}", raw);
+
+    try testing.expectError(error.InvalidConfigFormat, writeRaw(testing.allocator, "{broken"));
+    const again = try readRaw(testing.allocator);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings("{\"providers\":{}}", again); // untouched
+
+    var tmp_buf: [fs.max_path_bytes]u8 = undefined;
+    const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
+    try testing.expectError(error.FileNotFound, fs.cwd().openFile(tmp, .{}));
+}
+
+test "readRaw/writeRaw fail cleanly when no path is set" {
+    clearConfigPathForTest();
+    try testing.expectError(error.ConfigPathNotSet, readRaw(testing.allocator));
+    try testing.expectError(error.ConfigPathNotSet, writeRaw(testing.allocator, "{}"));
+}
+
+test "setConfigPath rejects paths longer than the buffer" {
+    defer clearConfigPathForTest();
+    const too_long: [fs.max_path_bytes + 1]u8 = @splat('a');
+    try testing.expectError(error.PathTooLong, setConfigPath(&too_long));
+}
+
+test "routing store: rollover is written into config.json, everything else preserved" {
+    var path_buf: [fs.max_path_bytes]u8 = undefined;
+    const path = try testConfigFile(&path_buf, "routing.json");
+    defer removeTestFiles(path);
+    defer clearConfigPathForTest();
+    try setConfigPath(path);
+
+    const initial =
+        \\{"providers":{"openai":{"api_key":"sk-x"}},"smart_routing":[{"name":"fast","api_key":"my-fast","main_model":"p/a","alternatives":["p/b"]}]}
+    ;
+    try writeRaw(testing.allocator, initial);
+
+    smart_routing.init(testing.allocator, initial);
+    defer smart_routing.deinit();
+    installRoutingStore();
+    defer smart_routing.setStore(null);
+
+    {
+        const handle = smart_routing.acquire().?;
+        defer handle.release();
+        const group = handle.sr.lookup("my-fast").?;
+        const next = (try handle.sr.rollover(group, testing.allocator)).?;
+        defer testing.allocator.free(next);
+        try handle.sr.persistState(testing.allocator);
+    }
+
+    const raw = try readRaw(testing.allocator);
+    defer testing.allocator.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
+    defer parsed.deinit();
+
+    const group = parsed.value.object.get("smart_routing").?.array.items[0].object;
+    try testing.expectEqualStrings("p/b", group.get("current_model").?.string);
+    try testing.expectEqualStrings("p/a", group.get("main_model").?.string);
+    const key = parsed.value.object.get("providers").?.object.get("openai").?.object.get("api_key").?;
+    try testing.expectEqualStrings("sk-x", key.string);
+
+    // resetGroup goes back to main_model and rewrites the file
+    {
+        const handle = smart_routing.acquire().?;
+        defer handle.release();
+        const g = handle.sr.lookup("my-fast").?;
+        try handle.sr.resetGroup(g, testing.allocator);
+    }
+    const raw2 = try readRaw(testing.allocator);
+    defer testing.allocator.free(raw2);
+    try testing.expect(std.mem.indexOf(u8, raw2, "\"current_model\": \"p/a\"") != null);
+}
+
+test "routing store: a missing config file surfaces as an error, not a crash" {
+    clearConfigPathForTest();
+    installRoutingStore();
+    defer smart_routing.setStore(null);
+
+    const groups = [_]smart_routing.RoutingState{.{ .name = "g", .current_model = "x" }};
+    try testing.expectError(error.ConfigPathNotSet, routing_store.save(testing.allocator, &groups));
 }

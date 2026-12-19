@@ -25,7 +25,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const core = @import("zag-core");
-const env = core.env;
+const fs = @import("fs.zig");
+const env = @import("env.zig");
 const time = core.time;
 
 /// Log output destination.
@@ -63,7 +64,7 @@ pub fn parseLevel(level_str: []const u8) std.log.Level {
 // Global state
 // ============================================================================
 
-var log_file: ?core.fs.File = null;
+var log_file: ?fs.File = null;
 var initialized: bool = false;
 var log_allocator: ?std.mem.Allocator = null;
 var log_output: LogOutput = .file;
@@ -86,7 +87,7 @@ var log_buffer: std.ArrayList(u8) = .empty;
 var max_file_size: usize = 10 * 1024 * 1024;
 var max_files: usize = 5;
 var buffer_threshold: usize = 8192;
-var log_path_buf: [core.fs.max_path_bytes]u8 = undefined;
+var log_path_buf: [fs.max_path_bytes]u8 = undefined;
 var log_path: []const u8 = "";
 
 /// Running count of bytes written to the current log file.
@@ -117,13 +118,13 @@ pub fn init(config: LogConfig, allocator: std.mem.Allocator) !void {
 
         // Ensure parent directory exists
         if (std.fs.path.dirname(path)) |dir| {
-            core.fs.cwd().makePath(dir) catch {};
+            fs.cwd().makePath(dir) catch {};
         }
 
         // Open file in append mode
-        log_file = core.fs.cwd().openFile(path, .{ .mode = .write_only }) catch |e| blk: {
+        log_file = fs.cwd().openFile(path, .{ .mode = .write_only }) catch |e| blk: {
             if (e == error.FileNotFound) {
-                break :blk try core.fs.cwd().createFile(path, .{ .truncate = false });
+                break :blk try fs.cwd().createFile(path, .{ .truncate = false });
             }
             return e;
         };
@@ -319,7 +320,7 @@ fn reopenLogFileLocked() void {
         log_file = null;
     }
     log_file_bytes = 0;
-    log_file = core.fs.cwd().createFile(log_path, .{ .truncate = false }) catch null;
+    log_file = fs.cwd().createFile(log_path, .{ .truncate = false }) catch null;
 }
 
 /// Rotate log files (must be called with buffer_mutex held).
@@ -332,8 +333,8 @@ fn rotateLogsLocked() void {
 
     var i: usize = max_files;
     while (i > 0) : (i -= 1) {
-        var old_path_buf: [core.fs.max_path_bytes]u8 = undefined;
-        var new_path_buf: [core.fs.max_path_bytes]u8 = undefined;
+        var old_path_buf: [fs.max_path_bytes]u8 = undefined;
+        var new_path_buf: [fs.max_path_bytes]u8 = undefined;
 
         const old_path = if (i == 1)
             log_path
@@ -343,19 +344,19 @@ fn rotateLogsLocked() void {
         const new_path = std.fmt.bufPrint(&new_path_buf, "{s}.{d}", .{ log_path, i }) catch continue;
 
         if (i == max_files) {
-            core.fs.cwd().deleteFile(new_path) catch {};
+            fs.cwd().deleteFile(new_path) catch {};
         }
 
-        core.fs.cwd().rename(old_path, new_path) catch {};
+        fs.cwd().rename(old_path, new_path) catch {};
     }
 
-    log_file = core.fs.cwd().createFile(log_path, .{ .truncate = false }) catch null;
+    log_file = fs.cwd().createFile(log_path, .{ .truncate = false }) catch null;
 }
 
 /// Get default log path based on OS.
 fn getDefaultLogPath() []const u8 {
     const Static = struct {
-        var path_buf: [core.fs.max_path_bytes]u8 = undefined;
+        var path_buf: [fs.max_path_bytes]u8 = undefined;
     };
 
     if (builtin.os.tag == .macos) {

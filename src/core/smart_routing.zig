@@ -22,13 +22,54 @@
 //!
 //! Thread-safety: each RouteGroup has its own mutex guarding `current_model`.
 //! The global singleton is guarded by `g_mutex` for init/reload only.
+//!
+//! Persistence: core does not know where (or whether) the current model of each
+//! group is stored. The consumer registers a `Store` via `setStore()`; core calls
+//! `Store.save` after every rollover and reset. Restoring state is done by the
+//! consumer through the `current_model` field of the JSON passed to `init()`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sync = @import("sync.zig");
-const config_mod = @import("config.zig");
 const log = @import("log.zig");
 const openai_common = @import("providers/openai/types.zig");
+
+// ============================================================================
+// Persistence hook (implemented by the consumer)
+// ============================================================================
+
+/// The routing position of one group, as handed to `Store.save`.
+pub const RoutingState = struct {
+    /// Group name as configured (empty for malformed placeholder entries).
+    name: []const u8,
+    /// Model the group currently routes to.
+    current_model: []const u8,
+};
+
+/// Consumer-supplied storage for smart-routing state.
+///
+/// `save` receives **all** groups in configuration order (including empty
+/// placeholders for malformed entries, so the position of an entry matches its
+/// position in the config array). Slices are only valid for the duration of the
+/// call; `allocator` is scratch memory for the duration of the call. `save` may
+/// be called from any request thread, but calls are serialized by core, so a
+/// stale snapshot can never overwrite a newer one.
+///
+/// A failing `save` is logged as a warning and never fails the request.
+pub const Store = struct {
+    save: *const fn (allocator: Allocator, groups: []const RoutingState) anyerror!void,
+};
+
+/// Active store. The pointee must outlive its registration (the consumer owns it).
+var g_store: std.atomic.Value(?*const Store) = std.atomic.Value(?*const Store).init(null);
+/// Serializes `Store.save` calls so snapshots reach the consumer in order.
+var g_store_mutex: sync.Mutex = .{};
+
+/// Register the consumer's store, or pass `null` to disable persistence
+/// (the default: routing state then lives in memory only).
+pub fn setStore(store: ?*const Store) void {
+    g_store.store(store, .release);
+}
 
 // ============================================================================
 // Data structures
@@ -253,9 +294,9 @@ pub const SmartRouting = struct {
         return @as(?[]u8, ret);
     }
 
-    /// Reset a group's current_model back to main_model and persist to config.
+    /// Reset a group's current_model back to main_model and persist it via the store.
     /// The stored copy uses the stable `self.allocator` (see `rollover`); the
-    /// passed `allocator` is used only for the transient work in `writeBack`.
+    /// passed `allocator` is used only for the transient snapshot in `persistState`.
     pub fn resetGroup(self: *SmartRouting, group: *RouteGroup, allocator: Allocator) !void {
         {
             // Allocate before locking so OOM never holds the mutex.
@@ -265,82 +306,60 @@ pub const SmartRouting = struct {
             self.allocator.free(group.current_model);
             group.current_model = new_model;
         }
-        try self.writeBack(allocator);
+        try self.persistState(allocator);
     }
 
-    /// Persist current_model values for all groups back to config.json.
-    /// Reads the raw JSON, patches each group's "current_model" field, writes back.
-    pub fn writeBack(self: *SmartRouting, allocator: Allocator) !void {
-        g_config_mutex.lock();
-        defer g_config_mutex.unlock();
-        const raw = config_mod.readRaw(allocator) catch |err| {
-            log.err("[smart_routing] writeBack: failed to read config: {}", .{err});
-            return err;
-        };
-        defer allocator.free(raw);
-
-        const patched = patchCurrentModels(allocator, raw, self.groups) catch |err| {
-            log.err("[smart_routing] writeBack: failed to patch JSON: {}", .{err});
-            return err;
-        };
-        defer allocator.free(patched);
-
-        config_mod.writeRaw(allocator, patched) catch |err| {
-            log.err("[smart_routing] writeBack: failed to write config: {}", .{err});
-            return err;
+    /// Hand the current model of every group to the consumer's `Store`.
+    /// No-op when no store is registered.
+    pub fn persistState(self: *SmartRouting, allocator: Allocator) !void {
+        const store = g_store.load(.acquire) orelse {
+            log.debug("[smart_routing] persistState: no store registered, state kept in memory only", .{});
+            return;
         };
 
-        log.info("[smart_routing] Persisted current_model for {d} group(s)", .{self.groups.len});
+        // Snapshot *inside* the store mutex: whichever call saves last also took
+        // the newest snapshot, so a stale state can never overwrite a newer one.
+        g_store_mutex.lock();
+        defer g_store_mutex.unlock();
+
+        const states = try self.snapshotState(allocator);
+        defer freeSnapshot(allocator, states);
+
+        store.save(allocator, states) catch |err| {
+            log.err("[smart_routing] persistState: store failed: {}", .{err});
+            return err;
+        };
+
+        log.info("[smart_routing] Persisted current_model for {d} group(s)", .{states.len});
+    }
+
+    /// Copy the routing position of all groups. `current_model` is duplicated
+    /// under the per-group mutex (race-free against concurrent rollover/reset).
+    /// Free with `freeSnapshot`.
+    fn snapshotState(self: *SmartRouting, allocator: Allocator) ![]RoutingState {
+        const states = try allocator.alloc(RoutingState, self.groups.len);
+        var copied: usize = 0;
+        errdefer {
+            for (states[0..copied]) |st| allocator.free(st.current_model);
+            allocator.free(states);
+        }
+        for (self.groups, 0..) |*g, i| {
+            g.mutex.lock();
+            defer g.mutex.unlock();
+            states[i] = .{
+                .name = g.name,
+                .current_model = try allocator.dupe(u8, g.current_model),
+            };
+            copied += 1;
+        }
+        return states;
+    }
+
+    fn freeSnapshot(allocator: Allocator, states: []RoutingState) void {
+        for (states) |st| allocator.free(st.current_model);
+        allocator.free(states);
     }
 };
-
-/// Patch the "current_model" field in each smart_routing array entry.
-/// Re-serialises only the smart_routing array; everything else is kept verbatim
-/// by rebuilding the full JSON object with std.json.Value manipulation.
-fn patchCurrentModels(allocator: Allocator, raw_json: []const u8, groups: []RouteGroup) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidConfigFormat;
-
-    const sr_value = parsed.value.object.get("smart_routing") orelse return error.InvalidConfigFormat;
-    if (sr_value != .array) return error.InvalidConfigFormat;
-
-    const items = sr_value.array.items;
-    const count = @min(items.len, groups.len);
-
-    // Collect heap copies so we can free them after stringification (bug #10 fix)
-    var copies = try allocator.alloc([]u8, count);
-    var n_copies: usize = 0;
-    defer {
-        // Only free the n_copies entries that were actually initialised — freeing
-        // the full `count` slots would call free() on uninitialised memory when
-        // some items are skipped via `continue` below.
-        for (copies[0..n_copies]) |c| allocator.free(c);
-        allocator.free(copies);
-    }
-
-    for (0..count) |i| {
-        if (items[i] != .object) continue;
-        // Read current_model under the per-group mutex to avoid a data race with
-        // concurrent rollover() / resetGroup() calls.
-        groups[i].mutex.lock();
-        const cur_copy = allocator.dupe(u8, groups[i].current_model) catch |e| {
-            groups[i].mutex.unlock();
-            return e;
-        };
-        groups[i].mutex.unlock();
-        copies[n_copies] = cur_copy;
-        n_copies += 1;
-        try items[i].object.put(allocator, "current_model", std.json.Value{ .string = cur_copy });
-    }
-
-    // Stringify the patched tree
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.print(allocator, "{f}", .{std.json.fmt(parsed.value, .{ .whitespace = .indent_2 })});
-    return buf.toOwnedSlice(allocator);
-}
 
 // ============================================================================
 // API key derivation
@@ -358,11 +377,6 @@ var g_rwlock: sync.RwLock = .{};
 // deinit() of the previous SmartRouting never touches a freed arena.
 // Read and written only while holding g_rwlock exclusive.
 var g_allocator: ?Allocator = null;
-// Serialises the readRaw/patchCurrentModels/writeRaw triple in writeBack() so
-// concurrent rollovers and config saves cannot interleave file writes.
-// Separate from g_rwlock to avoid a deadlock: callers hold g_rwlock shared
-// while calling writeBack(), so writeBack() must not acquire g_rwlock exclusive.
-var g_config_mutex: sync.Mutex = .{};
 
 /// RAII guard returned by acquire(). Holds the shared read-lock for its lifetime.
 /// Call release() (or defer handle.release()) when done with the SmartRouting pointer.
@@ -456,4 +470,124 @@ pub fn acquire() ?SmartRoutingHandle {
     }
     g_rwlock.unlockShared();
     return null;
+}
+
+// ============================================================================
+// Tests — persistence goes through the consumer-supplied Store
+// ============================================================================
+
+const testing = std.testing;
+
+const test_config =
+    \\{"smart_routing":[
+    \\  {"name":"fast","api_key":"my-fast","main_model":"p/a","alternatives":["p/b","p/c"]},
+    \\  5,
+    \\  {"name":"cheap","api_key":"my-cheap","main_model":"q/x","current_model":"q/y","alternatives":["q/y"]}
+    \\]}
+;
+
+/// In-memory Store: remembers the last snapshot it was given.
+const FakeStore = struct {
+    var calls: usize = 0;
+    var names: [8][32]u8 = undefined;
+    var name_lens: [8]usize = undefined;
+    var models: [8][32]u8 = undefined;
+    var model_lens: [8]usize = undefined;
+    var group_count: usize = 0;
+    var fail: bool = false;
+
+    fn reset() void {
+        calls = 0;
+        group_count = 0;
+        fail = false;
+    }
+
+    fn save(_: Allocator, groups: []const RoutingState) anyerror!void {
+        if (fail) return error.StoreDown;
+        calls += 1;
+        group_count = groups.len;
+        for (groups, 0..) |g, i| {
+            @memcpy(names[i][0..g.name.len], g.name);
+            name_lens[i] = g.name.len;
+            @memcpy(models[i][0..g.current_model.len], g.current_model);
+            model_lens[i] = g.current_model.len;
+        }
+    }
+
+    fn name(i: usize) []const u8 {
+        return names[i][0..name_lens[i]];
+    }
+
+    fn model(i: usize) []const u8 {
+        return models[i][0..model_lens[i]];
+    }
+
+    const store = Store{ .save = save };
+};
+
+test "rollover state is delivered to the store, all groups in config order" {
+    FakeStore.reset();
+    setStore(&FakeStore.store);
+    defer setStore(null);
+
+    var sr = (try SmartRouting.parse(testing.allocator, test_config)).?;
+    defer sr.deinit();
+
+    const group = sr.lookup("my-fast").?;
+    const next = (try sr.rollover(group, testing.allocator)).?;
+    defer testing.allocator.free(next);
+    try testing.expectEqualStrings("p/b", next);
+
+    try sr.persistState(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), FakeStore.calls);
+    try testing.expectEqual(@as(usize, 3), FakeStore.group_count);
+    try testing.expectEqualStrings("fast", FakeStore.name(0));
+    try testing.expectEqualStrings("p/b", FakeStore.model(0));
+    // malformed entry keeps its slot as an empty placeholder
+    try testing.expectEqualStrings("", FakeStore.name(1));
+    try testing.expectEqualStrings("cheap", FakeStore.name(2));
+    try testing.expectEqualStrings("q/y", FakeStore.model(2));
+}
+
+test "resetGroup restores main_model and persists it" {
+    FakeStore.reset();
+    setStore(&FakeStore.store);
+    defer setStore(null);
+
+    var sr = (try SmartRouting.parse(testing.allocator, test_config)).?;
+    defer sr.deinit();
+
+    const group = sr.lookup("my-cheap").?;
+    try sr.resetGroup(group, testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), FakeStore.calls);
+    try testing.expectEqualStrings("q/x", FakeStore.model(2));
+}
+
+test "a failing store reports the error but leaves in-memory state intact" {
+    FakeStore.reset();
+    FakeStore.fail = true;
+    setStore(&FakeStore.store);
+    defer setStore(null);
+
+    var sr = (try SmartRouting.parse(testing.allocator, test_config)).?;
+    defer sr.deinit();
+
+    const group = sr.lookup("my-fast").?;
+    const next = (try sr.rollover(group, testing.allocator)).?;
+    defer testing.allocator.free(next);
+
+    try testing.expectError(error.StoreDown, sr.persistState(testing.allocator));
+
+    const cur = try sr.getCurrentModel(group, testing.allocator);
+    defer testing.allocator.free(cur);
+    try testing.expectEqualStrings("p/b", cur);
+}
+
+test "without a store persistState is a no-op" {
+    setStore(null);
+    var sr = (try SmartRouting.parse(testing.allocator, test_config)).?;
+    defer sr.deinit();
+    try sr.persistState(testing.allocator);
 }

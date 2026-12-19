@@ -482,8 +482,14 @@ zig build lib:rls
 ### Run Tests
 
 ```bash
-# Integration tests
+# Everything: core-filesystem guard + unit tests + integration tests
 zig build test
+
+# Only the unit tests (core + wrapper)
+zig build test-unit --summary all
+
+# Only the integration tests
+zig build test-integration
 ```
 
 ### Version
@@ -519,7 +525,14 @@ just push-release
 │   ├── lib.zig               # Library entry point (C API for macOS app)
 │   ├── server.zig            # HTTP server
 │   ├── router.zig            # Request routing
-│   ├── config.zig            # Configuration loader
+│   ├── config.zig            # Config file: location, load, raw read/write, routing-state persistence
+│   ├── fs.zig                # Filesystem helpers (read/write, atomic writes, path conventions)
+│   ├── env.zig               # Environment variable access
+│   ├── curl.zig              # curl-backed HTTP transport (HAI OIDC/OAuth)
+│   ├── auth_callback.zig     # Browser opener + local redirect listener (interactive login)
+│   ├── process_stats.zig     # Memory / CPU statistics source
+│   ├── metrics.zig           # File-backed metrics store (metrics.json)
+│   ├── copilot.zig           # File-backed Copilot token store (apps.json)
 │   ├── core/                 # Core business logic
 │   │   ├── client.zig        # HTTP client for upstream providers
 │   │   ├── completion.zig    # Completion request handling
@@ -527,6 +540,7 @@ just push-release
 │   │   ├── pricing.zig       # Pricing engine (per-token cost tracking, auto-update)
 │   │   ├── provider.zig      # Provider abstraction
 │   │   ├── smart_routing.zig # Model failover groups (quota/error-based rollover)
+│   │   ├── transport.zig     # Consumer-supplied HTTP transport interface
 │   │   ├── auth/             # Authentication modules (OIDC, OAuth, PKCE)
 │   │   ├── cache/            # Token & model caching
 │   │   └── providers/
@@ -544,6 +558,8 @@ just push-release
 │   │   ├── config.zig        # /v1/config/*
 │   │   └── template.zig      # /v1/html/*
 │   └── templates/            # Embedded HTML pages (config UI, device flow)
+├── scripts/
+│   └── check-core-fs.sh      # Guard: core must not touch the filesystem
 ├── include/
 │   └── zig-zag.h             # C header for FFI
 ├── ui/

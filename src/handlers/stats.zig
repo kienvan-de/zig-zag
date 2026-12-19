@@ -37,8 +37,9 @@ pub fn handle(
         return http.sendJsonResponse(connection, .not_found, "{\"error\":\"Not Found\"}");
     }
 
-    const cfg = core.config.get();
-    const budget = cfg.cost_controls.budget;
+    const config_lease = core.config.acquire();
+    defer config_lease.release();
+    const budget = config_lease.config().cost_controls.budget;
 
     const costs_json = core.utils.serializeAllCosts(allocator) catch |err| {
         log.err("[stats] serializeAllCosts failed: {}", .{err});

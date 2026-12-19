@@ -16,14 +16,15 @@
 //!
 //! Token usage is tracked in a two-layer map (provider → model → TokenUsage),
 //! which is the single source of truth for token counts and cost calculations.
-//! Network I/O and process stats (memory, CPU) use atomic counters.
-//! All state is persisted to ~/.config/zig-zag/metrics.json on shutdown.
+//! Network I/O uses atomic counters; process stats (memory, CPU) are supplied by the
+//! consumer through `setProcessStatsSource`.
+//!
+//! Persistence: core does not know where (or whether) usage is stored. The
+//! consumer registers a `Store` via `setStore()`; `load()` / `persist()` then
+//! exchange a `State` (period start + per-model usage) with it.
 
 const std = @import("std");
-const fs = @import("fs.zig");
 const time = @import("time.zig");
-const builtin = @import("builtin");
-const env = @import("env.zig");
 const log = @import("log.zig");
 
 // ============================================================================
@@ -122,6 +123,16 @@ pub fn resetCosts() void {
 /// Thread-safe: uses an atomic load with monotonic ordering.
 pub fn getPeriodStart() i64 {
     return period_start.load(.monotonic);
+}
+
+/// Set the budget period start (seconds since the Unix epoch).
+///
+/// For embedders that restore usage themselves (via `recordUsage`) instead of
+/// through a `Store`: call this after replaying usage, so the next
+/// `utils.enforceBudget` does not treat the period as "never initialised"
+/// (`0`) and zero the replayed counters. Thread-safe (atomic store).
+pub fn setPeriodStart(ts: i64) void {
+    period_start.store(ts, .monotonic);
 }
 
 /// Initialize the per-provider/model usage map. Must be called once at startup.
@@ -272,138 +283,28 @@ pub fn freeUsageSnapshot(allocator: std.mem.Allocator, snapshot_slice: []Provide
 }
 
 // ============================================================================
-// Process Stats from OS
+// Process stats — provided by the consumer
 // ============================================================================
 
-/// task_vm_info struct for getting phys_footprint (what `top` shows as MEM).
-/// We only need the first few fields up to phys_footprint.
-const TaskVmInfo = extern struct {
-    virtual_size: u64,
-    region_count: i32,
-    page_size: i32,
-    resident_size: u64,
-    resident_size_peak: u64,
-    device: u64,
-    device_peak: u64,
-    internal: u64,
-    internal_peak: u64,
-    external: u64,
-    external_peak: u64,
-    reusable: u64,
-    reusable_peak: u64,
-    purgeable_volatile_pmap: u64,
-    purgeable_volatile_resident: u64,
-    purgeable_volatile_virtual: u64,
-    compressed: u64,
-    compressed_peak: u64,
-    compressed_lifetime: u64,
-    phys_footprint: u64, // This is what `top` shows as MEM
+/// Memory and CPU usage of the host process. Core does not measure these itself
+/// (that needs OS-specific calls and file reads); the consumer supplies them.
+pub const ProcessStats = struct {
+    /// Memory footprint in bytes (0 = unknown).
+    memory_bytes: u64 = 0,
+    /// Total CPU time (user + system) in **microseconds** (0 = unknown).
+    cpu_time_us: u64 = 0,
 };
 
-const TASK_VM_INFO: i32 = 22;
+/// Consumer-supplied source of process stats; called by `snapshot()`.
+/// Must be cheap and must not block. May be called from any thread.
+pub const ProcessStatsSource = *const fn () ProcessStats;
 
-/// Get process stats (memory footprint and CPU time) from OS.
-/// - macOS: Mach task_info for phys_footprint (like `top` MEM), getrusage for CPU time
-/// - Linux: /proc/self/statm for RSS, getrusage for CPU time
-/// - Windows: GetProcessTimes + K32GetProcessMemoryInfo
-/// - Other POSIX: falls back to getrusage (peak RSS, CPU time)
-fn getProcessStats() struct { memory_bytes: u64, cpu_time_us: u64 } {
-    if (builtin.os.tag == .macos) {
-        const c = std.c;
-        var memory_bytes: u64 = 0;
+var g_process_stats_source: std.atomic.Value(?ProcessStatsSource) = std.atomic.Value(?ProcessStatsSource).init(null);
 
-        // Memory: phys_footprint via TASK_VM_INFO (matches `top` MEM column)
-        var vm_info: TaskVmInfo = std.mem.zeroes(TaskVmInfo);
-        var vm_count: c.mach_msg_type_number_t = @sizeOf(TaskVmInfo) / @sizeOf(u32);
-        const vm_result = c.task_info(
-            c.mach_task_self(),
-            TASK_VM_INFO,
-            @ptrCast(&vm_info),
-            &vm_count,
-        );
-        if (vm_result == 0) {
-            memory_bytes = vm_info.phys_footprint;
-        }
-
-        // CPU time via std.Io Clock.cpu_process — cross-platform, no getrusage needed.
-        const cpu_ts = std.Io.Clock.cpu_process.now(time.io());
-        const cpu_time_us: u64 = @intCast(@max(0, @divTrunc(cpu_ts.nanoseconds, 1000)));
-
-        return .{ .memory_bytes = memory_bytes, .cpu_time_us = cpu_time_us };
-    } else if (builtin.os.tag == .linux) {
-        // Linux: Read /proc/self/statm for RSS
-        var memory_bytes: u64 = 0;
-        if (fs.openFileAbsolute("/proc/self/statm", .{})) |file| {
-            defer file.close();
-            var buf: [128]u8 = undefined;
-            if (file.readAll(&buf)) |bytes_read| {
-                const content = buf[0..bytes_read];
-                var iter = std.mem.splitScalar(u8, content, ' ');
-                _ = iter.next(); // skip size
-                if (iter.next()) |rss_pages_str| {
-                    if (std.fmt.parseInt(u64, rss_pages_str, 10)) |rss_pages| {
-                        memory_bytes = rss_pages * std.heap.pageSize();
-                    } else |_| {}
-                }
-            } else |_| {}
-        } else |_| {}
-
-        // CPU time via std.Io Clock.cpu_process — cross-platform, no getrusage needed.
-        const cpu_ts = std.Io.Clock.cpu_process.now(time.io());
-        const cpu_time_us: u64 = @intCast(@max(0, @divTrunc(cpu_ts.nanoseconds, 1000)));
-
-        return .{ .memory_bytes = memory_bytes, .cpu_time_us = cpu_time_us };
-    } else if (builtin.os.tag == .windows) {
-        // Windows: K32GetProcessMemoryInfo for working set (memory).
-        // CPU time via std.Io Clock.cpu_process — replaces GetProcessTimes.
-        const win = struct {
-            const ProcessMemoryCounters = extern struct {
-                cb: u32,
-                page_fault_count: u32,
-                peak_working_set_size: usize,
-                working_set_size: usize,
-                quota_peak_paged_pool_usage: usize,
-                quota_paged_pool_usage: usize,
-                quota_peak_non_paged_pool_usage: usize,
-                quota_non_paged_pool_usage: usize,
-                pagefile_usage: usize,
-                peak_pagefile_usage: usize,
-            };
-            extern "kernel32" fn GetCurrentProcess() callconv(.c) std.os.windows.HANDLE;
-            extern "kernel32" fn K32GetProcessMemoryInfo(
-                process: std.os.windows.HANDLE,
-                counters: *ProcessMemoryCounters,
-                cb: u32,
-            ) callconv(.c) c_int; // BOOL
-        };
-
-        var memory_bytes: u64 = 0;
-        const handle = win.GetCurrentProcess();
-
-        var pmc: win.ProcessMemoryCounters = std.mem.zeroes(win.ProcessMemoryCounters);
-        pmc.cb = @sizeOf(win.ProcessMemoryCounters);
-        if (win.K32GetProcessMemoryInfo(handle, &pmc, pmc.cb) != 0) {
-            memory_bytes = pmc.working_set_size;
-        }
-
-        // CPU time via std.Io Clock.cpu_process — cross-platform, replaces GetProcessTimes.
-        const cpu_ts = std.Io.Clock.cpu_process.now(time.io());
-        const cpu_time_us: u64 = @intCast(@max(0, @divTrunc(cpu_ts.nanoseconds, 1000)));
-
-        return .{ .memory_bytes = memory_bytes, .cpu_time_us = cpu_time_us };
-    } else {
-        // Other POSIX (FreeBSD, ...): rusage for memory (maxrss). Note maxrss units
-        // vary by platform (bytes on FreeBSD, KiB on NetBSD/OpenBSD).
-        // CPU time via std.Io Clock.cpu_process — no getrusage needed for CPU.
-        var usage: std.posix.rusage = undefined;
-        const result = std.posix.system.getrusage(std.posix.system.rusage.SELF, &usage);
-        const memory_bytes: u64 = if (result == 0) @intCast(@max(0, usage.maxrss)) else 0;
-
-        const cpu_ts = std.Io.Clock.cpu_process.now(time.io());
-        const cpu_time_us: u64 = @intCast(@max(0, @divTrunc(cpu_ts.nanoseconds, 1000)));
-
-        return .{ .memory_bytes = memory_bytes, .cpu_time_us = cpu_time_us };
-    }
+/// Register the process-stats source, or pass `null` to unregister. Without a
+/// source `snapshot()` reports zero memory and CPU time.
+pub fn setProcessStatsSource(source: ?ProcessStatsSource) void {
+    g_process_stats_source.store(source, .release);
 }
 
 // ============================================================================
@@ -416,12 +317,11 @@ fn getProcessStats() struct { memory_bytes: u64, cpu_time_us: u64 } {
 /// Token totals are derived by iterating usage_map under a shared read lock.
 /// Network and process stats are read from atomic counters.
 pub const Snapshot = struct {
-    /// Memory footprint of the process in bytes.
-    /// macOS: `phys_footprint` from `TASK_VM_INFO` (matches the `top` MEM column).
-    /// Linux: RSS from `/proc/self/statm`.
-    /// Windows: working set from `K32GetProcessMemoryInfo`.
+    /// Memory footprint of the process in bytes, as reported by the registered
+    /// `ProcessStatsSource` (0 if none is registered).
     memory_bytes: u64,
-    /// Total CPU time (user + system) consumed by the process, in **microseconds**.
+    /// Total CPU time (user + system) consumed by the process, in **microseconds**
+    /// (from the registered `ProcessStatsSource`; 0 if none is registered).
     cpu_time_us: u64,
     /// Cumulative bytes received from downstream clients since the process started.
     network_rx_bytes: u64,
@@ -439,9 +339,9 @@ pub const Snapshot = struct {
 
 /// Capture a point-in-time `Snapshot` of all tracked metrics.
 /// Token totals are derived by iterating `usage_map` under a shared read lock.
-/// Process stats (RSS, CPU) are obtained from the OS.
+/// Process stats (RSS, CPU) come from the registered `ProcessStatsSource`.
 pub fn snapshot() Snapshot {
-    const process_stats = getProcessStats();
+    const process_stats = if (g_process_stats_source.load(.acquire)) |source| source() else ProcessStats{};
 
     var input: u64 = 0;
     var output: u64 = 0;
@@ -477,95 +377,89 @@ pub fn snapshot() Snapshot {
 }
 
 // ============================================================================
-// Persistence — load/save accumulated metrics to ~/.config/zig-zag/metrics.json
+// Persistence — delegated to a consumer-supplied Store
 // ============================================================================
 
-const METRICS_FILENAME = "metrics.json";
+/// Everything that survives a restart: the budget period start and the
+/// per-provider/model token usage.
+pub const State = struct {
+    /// Budget period start (seconds since epoch). 0 = not set.
+    period_start: i64,
+    /// Usage per provider and model.
+    usage: []ProviderUsage,
+};
 
-fn getMetricsPath(buf: []u8) ?[]const u8 {
-    if (env.get("ZIG_ZAG_METRICS")) |p| return p;
-    return fs.zigZagDataPath(buf, METRICS_FILENAME);
+/// Consumer-supplied storage for metrics.
+///
+/// - `load` returns the previously saved state, or `null` if there is none.
+///   All memory in the returned `State` must be allocated with the given
+///   allocator with the same layout as `snapshotUsageByProvider` (provider and
+///   model names duplicated, `models` slices allocated); core releases it with
+///   `freeUsageSnapshot`.
+/// - `save` receives a snapshot that is only valid for the duration of the call;
+///   `allocator` is scratch memory for the duration of the call.
+///
+/// Failures are logged as warnings; they never affect request handling.
+pub const Store = struct {
+    load: *const fn (allocator: std.mem.Allocator) anyerror!?State,
+    save: *const fn (allocator: std.mem.Allocator, state: State) anyerror!void,
+};
+
+/// Active store. The pointee must outlive its registration (the consumer owns it).
+var g_store: std.atomic.Value(?*const Store) = std.atomic.Value(?*const Store).init(null);
+
+/// Register the consumer's store, or pass `null` to disable persistence
+/// (the default: metrics then live in memory only).
+pub fn setStore(store: ?*const Store) void {
+    g_store.store(store, .release);
 }
 
-/// Load persisted metrics from `~/.config/zig-zag/metrics.json`.
+/// Restore persisted metrics from the registered `Store`.
 ///
 /// Restores `usage_map` (provider → model → TokenUsage) and `period_start`.
 /// Must be called after `initUsageMap` and before `checkBudgetPeriodOnStartup`.
+/// No-op when no store is registered.
 pub fn load() void {
     if (!usage_map_initialized) return;
+    const store = g_store.load(.acquire) orelse return;
 
-    var path_buf: [fs.max_path_bytes]u8 = undefined;
-    const path = getMetricsPath(&path_buf) orelse return;
-
-    const file = fs.cwd().openFile(path, .{}) catch |err| {
-        switch (err) {
-            error.FileNotFound => log.debug("No persisted metrics file, starting fresh", .{}),
-            else => log.warn("Failed to open metrics file: {}", .{err}),
-        }
+    const loaded = store.load(usage_map_alloc) catch |err| {
+        log.warn("Failed to load persisted metrics: {}", .{err});
+        return;
+    } orelse {
+        log.debug("No persisted metrics, starting fresh", .{});
         return;
     };
-    defer file.close();
+    defer freeUsageSnapshot(usage_map_alloc, loaded.usage);
 
-    // Read up to 1 MiB — usage maps with many models can be large.
-    const content = file.readToEndAlloc(usage_map_alloc, 1024 * 1024) catch |err| {
-        log.warn("Failed to read metrics file: {}", .{err});
-        return;
-    };
-    defer usage_map_alloc.free(content);
-
-    const parsed = std.json.parseFromSlice(std.json.Value, usage_map_alloc, content, .{}) catch |err| {
-        log.warn("Failed to parse metrics file: {}", .{err});
-        return;
-    };
-    defer parsed.deinit();
-
-    const root = parsed.value;
-    if (root != .object) return;
-
-    // Restore period_start
-    if (root.object.get("period_start")) |v| {
-        if (v == .integer) period_start.store(v.integer, .monotonic);
-    }
-
-    // Restore usage map
-    const usage_val = root.object.get("usage") orelse return;
-    if (usage_val != .object) return;
+    period_start.store(loaded.period_start, .monotonic);
 
     var total_input: u64 = 0;
     var total_output: u64 = 0;
-    var provider_iter = usage_val.object.iterator();
-    while (provider_iter.next()) |provider_entry| {
-        const provider_name = provider_entry.key_ptr.*;
-        if (provider_entry.value_ptr.* != .object) continue;
-
-        var model_iter = provider_entry.value_ptr.object.iterator();
-        while (model_iter.next()) |model_entry| {
-            const model_name = model_entry.key_ptr.*;
-            if (model_entry.value_ptr.* != .object) continue;
-            const obj = model_entry.value_ptr.object;
-
-            var usage = TokenUsage{};
-            if (obj.get("input"))       |v| { if (v == .integer and v.integer >= 0) usage.input       = @intCast(v.integer); }
-            if (obj.get("cache_write")) |v| { if (v == .integer and v.integer >= 0) usage.cache_write = @intCast(v.integer); }
-            if (obj.get("cache_read"))  |v| { if (v == .integer and v.integer >= 0) usage.cache_read  = @intCast(v.integer); }
-            if (obj.get("output"))      |v| { if (v == .integer and v.integer >= 0) usage.output      = @intCast(v.integer); }
-
-            // Insert into usage_map (write lock not needed — called before server starts)
-            const provider_result = usage_map.getOrPut(provider_name) catch continue;
+    for (loaded.usage) |provider_usage| {
+        for (provider_usage.models) |model_usage| {
+            // Write lock not needed — called before the server starts.
+            const provider_result = usage_map.getOrPut(provider_usage.provider) catch continue;
             if (!provider_result.found_existing) {
-                const key = usage_map_alloc.dupe(u8, provider_name) catch continue;
+                const key = usage_map_alloc.dupe(u8, provider_usage.provider) catch {
+                    _ = usage_map.remove(provider_usage.provider);
+                    continue;
+                };
                 provider_result.key_ptr.* = key;
                 provider_result.value_ptr.* = std.StringHashMap(TokenUsage).init(usage_map_alloc);
             }
             const inner = provider_result.value_ptr;
-            const model_result = inner.getOrPut(model_name) catch continue;
+            const model_result = inner.getOrPut(model_usage.model) catch continue;
             if (!model_result.found_existing) {
-                const key = usage_map_alloc.dupe(u8, model_name) catch continue;
+                const key = usage_map_alloc.dupe(u8, model_usage.model) catch {
+                    _ = inner.remove(model_usage.model);
+                    continue;
+                };
                 model_result.key_ptr.* = key;
             }
-            model_result.value_ptr.* = usage;
-            total_input  += usage.input;
-            total_output += usage.output;
+            model_result.value_ptr.* = model_usage.usage;
+            total_input += model_usage.usage.input;
+            total_output += model_usage.usage.output;
         }
     }
 
@@ -574,68 +468,172 @@ pub fn load() void {
     });
 }
 
-/// Persist `usage_map` and `period_start` to `~/.config/zig-zag/metrics.json`.
-/// Format: `{"period_start": N, "usage": {"provider": {"model": {input, cache_write, cache_read, output}}}}`
-/// Atomic write: temp file + rename.
+/// Hand `usage_map` and `period_start` to the registered `Store`.
+/// No-op when no store is registered or the usage map is not initialised.
 pub fn persist() void {
-    var path_buf: [fs.max_path_bytes]u8 = undefined;
-    const path = getMetricsPath(&path_buf) orelse return;
+    if (!usage_map_initialized) return;
+    const store = g_store.load(.acquire) orelse return;
 
-    // Build JSON into a dynamic buffer — map size is unbounded.
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(usage_map_alloc);
-
-    buf.print(usage_map_alloc, "{{\"period_start\":{d},\"usage\":{{", .{period_start.load(.monotonic)}) catch return;
-
-    if (usage_map_initialized) {
-        usage_map_lock.lockShared();
-        defer usage_map_lock.unlockShared();
-
-        var first_provider = true;
-        var outer = usage_map.iterator();
-        while (outer.next()) |provider_entry| {
-            if (!first_provider) buf.append(usage_map_alloc, ',') catch return;
-            first_provider = false;
-
-            buf.print(usage_map_alloc, "{f}:{{", .{std.json.fmt(provider_entry.key_ptr.*, .{})}) catch return;
-
-            var first_model = true;
-            var inner = provider_entry.value_ptr.iterator();
-            while (inner.next()) |model_entry| {
-                if (!first_model) buf.append(usage_map_alloc, ',') catch return;
-                first_model = false;
-                const u = model_entry.value_ptr.*;
-                buf.print(usage_map_alloc,
-                    "{f}:{{\"input\":{d},\"cache_write\":{d},\"cache_read\":{d},\"output\":{d}}}",
-                    .{ std.json.fmt(model_entry.key_ptr.*, .{}), u.input, u.cache_write, u.cache_read, u.output },
-                ) catch return;
-            }
-            buf.append(usage_map_alloc, '}') catch return;
-        }
-    }
-
-    buf.appendSlice(usage_map_alloc, "}}") catch return;
-
-    // Atomic write: write to temp file then rename
-    var tmp_path_buf: [fs.max_path_bytes]u8 = undefined;
-    const tmp_path = std.fmt.bufPrint(&tmp_path_buf, "{s}.tmp", .{path}) catch return;
-
-    const file = fs.cwd().createFile(tmp_path, .{}) catch |err| {
-        log.warn("Failed to create metrics temp file: {}", .{err});
+    const usage = snapshotUsageByProvider(usage_map_alloc) catch |err| {
+        log.warn("Failed to snapshot metrics for persistence: {}", .{err});
         return;
     };
-    file.writeAll(buf.items) catch |err| {
-        file.close();
-        fs.cwd().deleteFile(tmp_path) catch {};
-        log.warn("Failed to write metrics temp file: {}", .{err});
-        return;
-    };
-    file.close();
+    defer freeUsageSnapshot(usage_map_alloc, usage);
 
-    fs.cwd().rename(tmp_path, path) catch |err| {
-        log.warn("Failed to rename metrics temp file: {}", .{err});
-        fs.cwd().deleteFile(tmp_path) catch {};
+    store.save(usage_map_alloc, .{
+        .period_start = period_start.load(.monotonic),
+        .usage = usage,
+    }) catch |err| {
+        log.warn("Failed to persist metrics: {}", .{err});
     };
 }
 
+// ============================================================================
+// Tests — persistence goes through the consumer-supplied Store
+// ============================================================================
 
+const testing = std.testing;
+
+/// In-memory Store holding one State; records calls.
+const FakeStore = struct {
+    var saved_period_start: i64 = -1;
+    var saved_input: u64 = 0;
+    var saved_models: usize = 0;
+    var save_calls: usize = 0;
+    var load_calls: usize = 0;
+    var stored: ?State = null; // returned by load (allocated with testing.allocator)
+    var fail: bool = false;
+
+    fn reset() void {
+        saved_period_start = -1;
+        saved_input = 0;
+        saved_models = 0;
+        save_calls = 0;
+        load_calls = 0;
+        stored = null;
+        fail = false;
+    }
+
+    fn fakeLoad(allocator: std.mem.Allocator) anyerror!?State {
+        load_calls += 1;
+        if (fail) return error.StoreDown;
+        const st = stored orelse return null;
+        // hand out a fresh copy, like a real store reading from storage would
+        const models = try allocator.alloc(ModelUsage, st.usage[0].models.len);
+        for (st.usage[0].models, 0..) |m, i| {
+            models[i] = .{ .model = try allocator.dupe(u8, m.model), .usage = m.usage };
+        }
+        const usage = try allocator.alloc(ProviderUsage, 1);
+        usage[0] = .{ .provider = try allocator.dupe(u8, st.usage[0].provider), .models = models };
+        return .{ .period_start = st.period_start, .usage = usage };
+    }
+
+    fn fakeSave(_: std.mem.Allocator, state: State) anyerror!void {
+        save_calls += 1;
+        if (fail) return error.StoreDown;
+        saved_period_start = state.period_start;
+        saved_models = 0;
+        saved_input = 0;
+        for (state.usage) |p| {
+            for (p.models) |m| {
+                saved_models += 1;
+                saved_input += m.usage.input;
+            }
+        }
+    }
+
+    const store = Store{ .load = fakeLoad, .save = fakeSave };
+};
+
+fn resetMetricsGlobals() void {
+    setStore(null);
+    period_start.store(0, .monotonic);
+}
+
+test "persist hands period_start and usage to the store" {
+    resetMetricsGlobals();
+    FakeStore.reset();
+    setStore(&FakeStore.store);
+    defer resetMetricsGlobals();
+
+    initUsageMap(testing.allocator);
+    defer deinitUsageMap();
+    recordUsage("openai", "gpt-4o", 100, 0, 0, 50);
+    recordUsage("openai", "gpt-4o-mini", 11, 0, 0, 5);
+    setPeriodStart(1234);
+
+    persist();
+
+    try testing.expectEqual(@as(usize, 1), FakeStore.save_calls);
+    try testing.expectEqual(@as(i64, 1234), FakeStore.saved_period_start);
+    try testing.expectEqual(@as(usize, 2), FakeStore.saved_models);
+    try testing.expectEqual(@as(u64, 111), FakeStore.saved_input);
+}
+
+test "load restores usage and period_start from the store" {
+    resetMetricsGlobals();
+    FakeStore.reset();
+    setStore(&FakeStore.store);
+    defer resetMetricsGlobals();
+
+    var models = [_]ModelUsage{.{ .model = "gpt-4o", .usage = .{ .input = 9, .cache_write = 1, .cache_read = 2, .output = 3 } }};
+    var usage = [_]ProviderUsage{.{ .provider = "openai", .models = &models }};
+    FakeStore.stored = .{ .period_start = 777, .usage = &usage };
+
+    initUsageMap(testing.allocator);
+    defer deinitUsageMap();
+    load();
+
+    try testing.expectEqual(@as(i64, 777), getPeriodStart());
+    try testing.expectEqual(TokenUsage{ .input = 9, .cache_write = 1, .cache_read = 2, .output = 3 }, getModelUsage("openai", "gpt-4o").?);
+}
+
+test "load with nothing stored, a failing store, or no store leaves metrics untouched" {
+    resetMetricsGlobals();
+    FakeStore.reset();
+    defer resetMetricsGlobals();
+
+    initUsageMap(testing.allocator);
+    defer deinitUsageMap();
+
+    setStore(&FakeStore.store);
+    load(); // load returns null
+    try testing.expectEqual(@as(usize, 1), FakeStore.load_calls);
+    try testing.expectEqual(@as(i64, 0), getPeriodStart());
+
+    FakeStore.fail = true;
+    load(); // failure is logged, not propagated
+    persist(); // ditto for save
+    try testing.expectEqual(@as(i64, 0), getPeriodStart());
+
+    setStore(null);
+    load();
+    persist();
+    try testing.expect(getModelUsage("openai", "gpt-4o") == null);
+}
+
+test "setPeriodStart stores the value atomically" {
+    resetMetricsGlobals();
+    defer resetMetricsGlobals();
+    setPeriodStart(42);
+    try testing.expectEqual(@as(i64, 42), getPeriodStart());
+}
+
+test "snapshot reports process stats from the registered source, zeros without one" {
+    const Source = struct {
+        fn stats() ProcessStats {
+            return .{ .memory_bytes = 123, .cpu_time_us = 456 };
+        }
+    };
+    defer setProcessStatsSource(null);
+
+    setProcessStatsSource(null);
+    const none = snapshot();
+    try testing.expectEqual(@as(u64, 0), none.memory_bytes);
+    try testing.expectEqual(@as(u64, 0), none.cpu_time_us);
+
+    setProcessStatsSource(&Source.stats);
+    const some = snapshot();
+    try testing.expectEqual(@as(u64, 123), some.memory_bytes);
+    try testing.expectEqual(@as(u64, 456), some.cpu_time_us);
+}

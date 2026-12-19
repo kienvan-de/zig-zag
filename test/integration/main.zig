@@ -14,7 +14,8 @@
 
 const std = @import("std");
 const core = @import("zag-core");
-const env = core.env;
+const fs = @import("fs");
+const env = fs.env;
 const recorder = @import("recorder.zig");
 const MockClient = @import("mock_client.zig").MockClient;
 
@@ -247,7 +248,7 @@ fn caseFileExists(allocator: std.mem.Allocator, cases_root: []const u8, case_nam
     const path = std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ cases_root, case_name, filename }) catch return false;
     defer allocator.free(path);
 
-    const file = core.fs.cwd().openFile(path, .{}) catch return false;
+    const file = fs.cwd().openFile(path, .{}) catch return false;
     file.close();
     return true;
 }
@@ -356,7 +357,7 @@ pub const TestContext = struct {
         defer self.allocator.free(config_path);
         
         // Get absolute path for the config
-        const cwd_path = try core.fs.cwd().realpathAlloc(self.allocator, ".");
+        const cwd_path = try fs.cwd().realpathAlloc(self.allocator, ".");
         defer self.allocator.free(cwd_path);
         
         const abs_config_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ cwd_path, config_path });

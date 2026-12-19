@@ -14,11 +14,12 @@
 
 //! Core Dispatcher
 //!
-//! Two public entry points:
+//! Public entry points:
 //!
-//!   complete   — smart-routing loop + budget enforcement for any completion
-//!                protocol (chat / messages / responses). Calls a per-protocol
-//!                `run` function supplied as a comptime parameter.
+//!   complete        — smart-routing loop + budget enforcement for any completion
+//!                     protocol (chat / messages / responses). Calls a per-protocol
+//!                     `run` function supplied as a comptime parameter.
+//!   completeOutcome — same, but also reports the effective model and attempt count
 //!
 //!   listModels — fetch the model catalogue from all configured providers
 //!   freeModels — free the slice returned by listModels
@@ -61,6 +62,21 @@ const google_ai_studio = struct {
 // complete — smart-routing loop for completion protocols
 // ============================================================================
 
+/// How a successful `completeOutcome` call was served.
+pub const Outcome = struct {
+    /// Model that finally served the request: the smart-routing target when the
+    /// request used an alias, otherwise `request.model`. Caller-owned — free with
+    /// the allocator passed to `completeOutcome`.
+    effective_model: []u8,
+    /// Number of upstream attempts made (1 = served on the first try, 2 = one
+    /// rollover, ...).
+    attempts: u32,
+
+    pub fn deinit(self: Outcome, allocator: std.mem.Allocator) void {
+        allocator.free(self.effective_model);
+    }
+};
+
 /// Enforce budget, acquire smart-routing, and run `inner` with automatic model
 /// rollover on retryable errors. `inner` must have the signature:
 ///
@@ -72,6 +88,9 @@ const google_ai_studio = struct {
 /// failed without producing a parsed upstream body.
 ///
 /// `request` must have a `.model: []const u8` field used for smart-routing lookup.
+///
+/// Use `completeOutcome` when the caller also needs to know which model served
+/// the request.
 pub fn complete(
     comptime inner: anytype,
     writer: anytype,
@@ -79,7 +98,42 @@ pub fn complete(
     allocator: std.mem.Allocator,
     request: anytype,
 ) !void {
-    const cfg = config_mod.get();
+    const result = try completeImpl(inner, writer, err_writer, allocator, request);
+    if (result.model_buf) |buf| allocator.free(buf);
+}
+
+/// Same as `complete`, but reports which model served the request and how many
+/// attempts it took. On error only the error is returned (as with `complete`).
+pub fn completeOutcome(
+    comptime inner: anytype,
+    writer: anytype,
+    err_writer: anytype,
+    allocator: std.mem.Allocator,
+    request: anytype,
+) !Outcome {
+    const result = try completeImpl(inner, writer, err_writer, allocator, request);
+    const model = result.model_buf orelse try allocator.dupe(u8, request.model);
+    return .{ .effective_model = model, .attempts = result.attempts };
+}
+
+const ImplResult = struct {
+    /// Owned by the caller; null when the request did not go through a smart-routing alias.
+    model_buf: ?[]u8,
+    attempts: u32,
+};
+
+fn completeImpl(
+    comptime inner: anytype,
+    writer: anytype,
+    err_writer: anytype,
+    allocator: std.mem.Allocator,
+    request: anytype,
+) !ImplResult {
+    // Hold the configuration generation for the whole request (streaming included):
+    // a reload meanwhile must not free the provider configs this request uses.
+    const config_lease = config_mod.acquire();
+    defer config_lease.release();
+    const cfg = config_lease.config();
     try utils.enforceBudget(cfg);
 
     const sr_handle = smart_routing.acquire();
@@ -105,11 +159,14 @@ pub fn complete(
         const dispatch_err = inner(writer, err_writer, allocator, cfg, request, effective_model);
         if (dispatch_err) |_| {
             if (did_rollover and sr != null) {
-                sr.?.writeBack(allocator) catch |e| {
-                    log.warn("[smart_routing] writeBack failed: {}", .{e});
+                sr.?.persistState(allocator) catch |e| {
+                    log.warn("[smart_routing] persistState failed: {}", .{e});
                 };
             }
-            return;
+            // Hand the model buffer to the caller (disarms the defer above).
+            const model_buf = current_model_buf;
+            current_model_buf = null;
+            return .{ .model_buf = model_buf, .attempts = @intCast(rollover_count + 1) };
         } else |err| {
             // Retryable = transient/server upstream statuses (and 404/408) per
             // errors.isRetryableUpstream, plus the legacy catch-all UpstreamError
@@ -213,7 +270,9 @@ const FetchContext = struct {
 ///
 /// The returned slice is **caller-owned**. Free it with `freeModels()`.
 pub fn listModels(allocator: std.mem.Allocator) ![]openai_common.Model {
-    const cfg = config_mod.get();
+    const config_lease = config_mod.acquire();
+    defer config_lease.release();
+    const cfg = config_lease.config();
     const provider_count = cfg.providers.count();
 
     log.info("GET /v1/models - starting fetch from {d} providers", .{provider_count});
@@ -437,4 +496,190 @@ fn fetchModels(
     var r = response;
     r.deinit();
     return models;
+}
+
+// ============================================================================
+// Tests — completeOutcome, rollover and persistence of routing state
+// ============================================================================
+
+const testing = std.testing;
+const test_support = @import("test_support.zig");
+
+const test_providers_config =
+    \\{"providers":{}}
+;
+
+const test_routing_config =
+    \\{"smart_routing":[{"name":"g","api_key":"alias","main_model":"p/a","alternatives":["p/b","p/c"]}]}
+;
+
+/// Stub for the per-protocol `run` function: fails the first `fail_first` calls
+/// with a retryable error, records the models it was asked to use.
+const Stub = struct {
+    var calls: u32 = 0;
+    var fail_first: u32 = 0;
+    var last_model: [32]u8 = undefined;
+    var last_model_len: usize = 0;
+
+    fn reset(fail: u32) void {
+        calls = 0;
+        fail_first = fail;
+        last_model_len = 0;
+    }
+
+    fn run(writer: anytype, err_writer: anytype, allocator: std.mem.Allocator, cfg: *const config_mod.Config, request: anytype, model: []const u8) anyerror!void {
+        _ = writer;
+        _ = err_writer;
+        _ = allocator;
+        _ = cfg;
+        _ = request;
+        calls += 1;
+        @memcpy(last_model[0..model.len], model);
+        last_model_len = model.len;
+        if (calls <= fail_first) return error.UpstreamError;
+    }
+
+    fn lastModel() []const u8 {
+        return last_model[0..last_model_len];
+    }
+};
+
+const Request = struct { model: []const u8 };
+
+/// Routing store that counts saves and can be made to fail.
+const CountingStore = struct {
+    var saves: usize = 0;
+    var fail: bool = false;
+    var last_current: [32]u8 = undefined;
+    var last_len: usize = 0;
+
+    fn save(_: std.mem.Allocator, groups: []const smart_routing.RoutingState) anyerror!void {
+        saves += 1;
+        if (fail) return error.StoreDown;
+        @memcpy(last_current[0..groups[0].current_model.len], groups[0].current_model);
+        last_len = groups[0].current_model.len;
+    }
+
+    fn reset() void {
+        saves = 0;
+        fail = false;
+        last_len = 0;
+    }
+
+    const store = smart_routing.Store{ .save = save };
+};
+
+const Fixture = struct {
+    cfg: config_mod.Config,
+
+    /// Initialise in place: the config singleton points at `self.cfg`, so the
+    /// fixture must not be moved after this call.
+    fn setUp(self: *Fixture) !void {
+        self.cfg = try test_support.parseConfig(testing.allocator, test_providers_config);
+        config_mod.set(&self.cfg);
+        smart_routing.init(testing.allocator, test_routing_config);
+        CountingStore.reset();
+        smart_routing.setStore(&CountingStore.store);
+    }
+
+    fn tearDown(self: *Fixture) void {
+        smart_routing.setStore(null);
+        smart_routing.deinit();
+        config_mod.clear();
+        self.cfg.deinit();
+    }
+};
+
+test "completeOutcome without an alias reports the requested model and one attempt" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    Stub.reset(0);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(testing.allocator);
+
+    const outcome = try completeOutcome(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "p/direct" });
+    defer outcome.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("p/direct", outcome.effective_model);
+    try testing.expectEqual(@as(u32, 1), outcome.attempts);
+    try testing.expectEqual(@as(usize, 0), CountingStore.saves); // no rollover, nothing to persist
+}
+
+test "completeOutcome reports the alias target and attempt count after rollover; state is persisted" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    Stub.reset(1); // first attempt fails, second succeeds
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(testing.allocator);
+
+    const outcome = try completeOutcome(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "alias" });
+    defer outcome.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("p/b", outcome.effective_model);
+    try testing.expectEqual(@as(u32, 2), outcome.attempts);
+    try testing.expectEqualStrings("p/b", Stub.lastModel());
+
+    try testing.expectEqual(@as(usize, 1), CountingStore.saves);
+    try testing.expectEqualStrings("p/b", CountingStore.last_current[0..CountingStore.last_len]);
+}
+
+test "a failing store does not fail the request" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    Stub.reset(1);
+    CountingStore.fail = true;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(testing.allocator);
+
+    const outcome = try completeOutcome(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "alias" });
+    defer outcome.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("p/b", outcome.effective_model);
+    try testing.expectEqual(@as(usize, 1), CountingStore.saves); // attempted, failed, ignored
+}
+
+test "complete (wrapper) behaves like completeOutcome without leaking" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    Stub.reset(2); // rolls over twice: p/a -> p/b -> p/c
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(testing.allocator);
+
+    try complete(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "alias" });
+    try testing.expectEqual(@as(u32, 3), Stub.calls);
+    try testing.expectEqualStrings("p/c", Stub.lastModel());
+}
+
+test "exhausting all alternatives returns the upstream error" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+    Stub.reset(100);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var err_out: std.ArrayList(u8) = .empty;
+    defer err_out.deinit(testing.allocator);
+
+    try testing.expectError(
+        error.UpstreamError,
+        completeOutcome(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "alias" }),
+    );
+    try testing.expectEqual(@as(u32, 3), Stub.calls); // main + 2 alternatives
 }

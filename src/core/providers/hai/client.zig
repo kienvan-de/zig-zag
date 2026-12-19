@@ -45,7 +45,7 @@ const Anthropic = @import("../anthropic/types.zig");
 const Google = @import("../google_ai_studio/types.zig");
 const config_mod = @import("../../config.zig");
 const http_client = @import("../../client.zig");
-const curl = @import("../../curl.zig");
+const transport = @import("../../transport.zig");
 const log = @import("../../log.zig");
 const auth = @import("../../auth/mod.zig");
 const app_cache = @import("../../cache/app_cache.zig");
@@ -79,7 +79,9 @@ pub const HaiClient = struct {
     allocator: Allocator,
     config: *const config_mod.ProviderConfig,
     client: http_client.HttpClient,
-    curl_client: curl.CurlClient,
+    /// HTTP for the OIDC/OAuth endpoints (TLS client-cert servers the stdlib cannot
+    /// talk to) — performed by the consumer-registered transport.
+    transport_client: transport.Client,
     oidc: auth.OIDC,
     oauth: auth.OAuth,
 
@@ -155,7 +157,7 @@ pub const HaiClient = struct {
                 @intCast(max_response_size_mb * 1024 * 1024),
                 null,
             ),
-            .curl_client = try curl.CurlClient.init(allocator),
+            .transport_client = transport.Client.init(allocator),
             .oidc = auth.OIDC.init(allocator, auth_domain, oidc_config_path),
             .oauth = auth.OAuth.init(allocator, "hai", client_id),
             .api_url = api_url,
@@ -173,7 +175,7 @@ pub const HaiClient = struct {
     pub fn deinit(self: *HaiClient) void {
         self.oidc.deinit();
         self.client.deinit();
-        self.curl_client.deinit();
+        self.transport_client.deinit();
     }
 
     // ========================================================================
@@ -238,9 +240,9 @@ pub const HaiClient = struct {
     /// Try to refresh token using cached refresh token
     /// Returns new access_token (caller owns) or null if refresh not possible
     fn tryRefreshToken(self: *HaiClient) !?[]const u8 {
-        // Discover OIDC endpoints if not already done (use curl for TLS compatibility)
+        // Discover OIDC endpoints if not already done (via the transport, for TLS compatibility)
         log.debug("HAI: tryRefreshToken - discovering OIDC endpoints...", .{});
-        _ = self.oidc.discover(&self.curl_client) catch |err| {
+        _ = self.oidc.discover(&self.transport_client) catch |err| {
             log.err("HAI: OIDC discovery failed: {}", .{err});
             return err;
         };
@@ -249,9 +251,9 @@ pub const HaiClient = struct {
         const oidc_config = self.oidc.config orelse return error.OIDCNotDiscovered;
         log.debug("HAI: tryRefreshToken - token_endpoint: {s}", .{oidc_config.token_endpoint});
 
-        // Try to refresh using oauth member (use curl for TLS compatibility)
+        // Try to refresh using oauth member (via the transport, for TLS compatibility)
         log.debug("HAI: tryRefreshToken - attempting token refresh...", .{});
-        const result = self.oauth.refreshAndCache(&self.curl_client, oidc_config.token_endpoint) catch |err| {
+        const result = self.oauth.refreshAndCache(&self.transport_client, oidc_config.token_endpoint) catch |err| {
             log.err("HAI: Token refresh failed with error: {}", .{err});
             return err;
         };
@@ -259,23 +261,21 @@ pub const HaiClient = struct {
         return result;
     }
 
-    /// Full browser-based OIDC authentication flow.
-    /// Opens the system browser for user login, waits for the callback,
-    /// exchanges the auth code for tokens, and caches them.
+    /// Interactive OIDC authentication (authorization code + PKCE).
+    ///
+    /// Core builds the PKCE pair, `state` and authorization URL, then asks the
+    /// consumer-registered authorizer to get the user to log in and return the
+    /// redirect's `code` and `state` (core does not open links or listen for the
+    /// redirect). Core verifies `state`, exchanges the code and caches the tokens.
     /// Returns access_token (caller owns).
-    /// Options for `browserAuthFlow`.
-    pub const BrowserAuthOptions = struct {
-        success_html: ?[]const u8 = null,
-        error_html_template: ?[]const u8 = null,
-    };
-
     ///
     /// This is called explicitly by the config auth API
-    /// (`POST /v1/config/hai/auth`), NOT during normal request flow.
-    pub fn browserAuthFlow(self: *HaiClient, options: BrowserAuthOptions) ![]const u8 {
-        // 1. Discover OIDC endpoints (use curl for TLS compatibility)
+    /// (`POST /v1/config/hai/auth`) and by auto re-auth, NOT during normal request flow.
+    /// Fails with `error.AuthorizerNotConfigured` when no authorizer is registered.
+    pub fn browserAuthFlow(self: *HaiClient) ![]const u8 {
+        // 1. Discover OIDC endpoints (via the transport, for TLS compatibility)
         log.debug("HAI: browserAuthFlow - discovering OIDC endpoints...", .{});
-        _ = self.oidc.discover(&self.curl_client) catch |err| {
+        _ = self.oidc.discover(&self.transport_client) catch |err| {
             log.err("HAI: browserAuthFlow - OIDC discovery failed: {}", .{err});
             return err;
         };
@@ -303,24 +303,28 @@ pub const HaiClient = struct {
         });
         defer auth_url.deinit(self.allocator);
 
-        // 5. Open browser
-        try auth.callback_server.openBrowser(auth_url.url);
-
-        // 6. Wait for callback
-        var cb_config = auth.callback_server.CallbackConfig{
-            .port = self.redirect_port,
-            .path = self.redirect_path,
+        // 5. Let the consumer get the user to log in and return code + state
+        var callback_result = auth.authorizer.authorize(self.allocator, .{
+            .auth_url = auth_url.url,
+            .redirect_port = self.redirect_port,
+            .redirect_path = self.redirect_path,
             .expected_state = auth_url.state,
             .timeout_ms = 120_000,
+        }) catch |err| {
+            log.err("HAI: authorization failed: {}", .{err});
+            return err;
         };
-        if (options.success_html) |html| cb_config.success_html = html;
-        if (options.error_html_template) |html| cb_config.error_html_template = html;
-        var callback_result = try auth.callback_server.waitForCallback(self.allocator, cb_config);
         defer callback_result.deinit(self.allocator);
 
-        // 7. Exchange code for tokens and cache (use curl for TLS compatibility)
+        // 6. Verify the state echoed by the identity provider (CSRF protection)
+        if (!std.mem.eql(u8, callback_result.state, auth_url.state)) {
+            log.err("HAI: state mismatch in authorization response", .{});
+            return error.StateMismatch;
+        }
+
+        // 7. Exchange code for tokens and cache (via the transport, for TLS compatibility)
         const access_token = try self.oauth.exchangeCodeAndCache(
-            &self.curl_client,
+            &self.transport_client,
             oidc_config.token_endpoint,
             callback_result.code,
             redirect_uri,
@@ -574,4 +578,212 @@ test "resolveGeminiPath: trailing slash in base is tolerated" {
     var buf: [256]u8 = undefined;
     const path = try HaiClient.resolveGeminiPath("/gemini/v1beta/models/", "gemini-4-carbon", false, &buf);
     try std.testing.expectEqualStrings("/gemini/v1beta/models/gemini-4-carbon:generateContent", path);
+}
+
+// ============================================================================
+// Tests — interactive auth through the consumer-supplied authorizer + transport
+// ============================================================================
+
+const testing = std.testing;
+const token_cache_mod = @import("../../cache/token_cache.zig");
+
+/// Fake identity provider behind the transport (OIDC discovery + token endpoint).
+const FakeIdp = struct {
+    var discovery_calls: usize = 0;
+    var token_calls: usize = 0;
+    var last_token_body: [512]u8 = undefined;
+    var last_token_body_len: usize = 0;
+
+    fn reset() void {
+        discovery_calls = 0;
+        token_calls = 0;
+        last_token_body_len = 0;
+    }
+
+    fn request(allocator: Allocator, req: transport.Request) anyerror!transport.Response {
+        const json = if (std.mem.endsWith(u8, req.url, "/.well-known/openid-configuration")) blk: {
+            discovery_calls += 1;
+            break :blk
+            \\{"issuer":"https://idp.test","authorization_endpoint":"https://idp.test/authorize",
+            \\ "token_endpoint":"https://idp.test/token","jwks_uri":"https://idp.test/jwks"}
+            ;
+        } else if (std.mem.eql(u8, req.url, "https://idp.test/token")) blk: {
+            token_calls += 1;
+            const body = req.body orelse "";
+            @memcpy(last_token_body[0..body.len], body);
+            last_token_body_len = body.len;
+            break :blk
+            \\{"access_token":"the-access-token","token_type":"Bearer","expires_in":3600,"refresh_token":"the-refresh-token"}
+            ;
+        } else return error.UnexpectedUrl;
+        return .{ .status = .ok, .body = try allocator.dupe(u8, json), .allocator = allocator };
+    }
+
+    fn tokenBody() []const u8 {
+        return last_token_body[0..last_token_body_len];
+    }
+
+    const transport_impl = transport.Transport{ .request = request };
+};
+
+/// Fake consumer authorizer: records the request and answers with a configurable state.
+const FakeAuthorizer = struct {
+    var calls: usize = 0;
+    var auth_url_buf: [1024]u8 = undefined;
+    var auth_url_len: usize = 0;
+    var port: u16 = 0;
+    var path_buf: [64]u8 = undefined;
+    var path_len: usize = 0;
+    var timeout_ms: u64 = 0;
+    var wrong_state = false;
+    var fail_with: ?anyerror = null;
+
+    fn reset() void {
+        calls = 0;
+        auth_url_len = 0;
+        wrong_state = false;
+        fail_with = null;
+    }
+
+    fn authorize(allocator: Allocator, request: auth.AuthorizationRequest) anyerror!auth.AuthorizationResponse {
+        calls += 1;
+        @memcpy(auth_url_buf[0..request.auth_url.len], request.auth_url);
+        auth_url_len = request.auth_url.len;
+        port = request.redirect_port;
+        @memcpy(path_buf[0..request.redirect_path.len], request.redirect_path);
+        path_len = request.redirect_path.len;
+        timeout_ms = request.timeout_ms;
+        if (fail_with) |e| return e;
+        return .{
+            .code = try allocator.dupe(u8, "auth-code-123"),
+            .state = try allocator.dupe(u8, if (wrong_state) "forged-state" else request.expected_state),
+        };
+    }
+
+    fn authUrl() []const u8 {
+        return auth_url_buf[0..auth_url_len];
+    }
+};
+
+fn hai_test_config(allocator: Allocator) !std.json.ObjectMap {
+    var obj = std.json.ObjectMap{};
+    errdefer obj.deinit(allocator);
+    try obj.put(allocator, "api_url", .{ .string = "https://api.test" });
+    try obj.put(allocator, "client_id", .{ .string = "hai-client" });
+    try obj.put(allocator, "auth_domain", .{ .string = "https://idp.test" });
+    try obj.put(allocator, "oidc_config_path", .{ .string = "/.well-known/openid-configuration" });
+    try obj.put(allocator, "redirect_port", .{ .integer = 8335 });
+    try obj.put(allocator, "redirect_path", .{ .string = "/auth-code" });
+    try obj.put(allocator, "models_path", .{ .string = "/models" });
+    try obj.put(allocator, "chat_completions_path", .{ .string = "/chat" });
+    return obj;
+}
+
+const HaiFixture = struct {
+    obj: std.json.ObjectMap,
+    cfg: config_mod.ProviderConfig,
+
+    fn setUp() !HaiFixture {
+        app_cache.init(testing.allocator);
+        token_cache_mod.init(testing.allocator);
+        FakeIdp.reset();
+        FakeAuthorizer.reset();
+        transport.setTransport(&FakeIdp.transport_impl);
+        auth.authorizer.setAuthorizer(&FakeAuthorizer.authorize);
+
+        var f: HaiFixture = undefined;
+        f.obj = try hai_test_config(testing.allocator);
+        f.cfg = .{ .allocator = testing.allocator, .name = "hai", .raw = .{ .object = f.obj } };
+        return f;
+    }
+
+    fn tearDown(self: *HaiFixture) void {
+        auth.authorizer.setAuthorizer(null);
+        transport.setTransport(null);
+        self.obj.deinit(testing.allocator);
+        token_cache_mod.deinit();
+        app_cache.deinit();
+    }
+};
+
+test "browserAuthFlow: authorizer gets the URL, core verifies state, exchanges and caches the token" {
+    var f = try HaiFixture.setUp();
+    defer f.tearDown();
+
+    var client = try HaiClient.init(testing.allocator, &f.cfg);
+    defer client.deinit();
+
+    const token = try client.browserAuthFlow();
+    defer testing.allocator.free(token);
+    try testing.expectEqualStrings("the-access-token", token);
+
+    // what the consumer was asked for
+    try testing.expectEqual(@as(usize, 1), FakeAuthorizer.calls);
+    try testing.expectEqual(@as(u16, 8335), FakeAuthorizer.port);
+    try testing.expectEqualStrings("/auth-code", FakeAuthorizer.path_buf[0..FakeAuthorizer.path_len]);
+    try testing.expectEqual(@as(u64, 120_000), FakeAuthorizer.timeout_ms);
+    const url = FakeAuthorizer.authUrl();
+    try testing.expect(std.mem.startsWith(u8, url, "https://idp.test/authorize?response_type=code&client_id=hai-client"));
+    try testing.expect(std.mem.indexOf(u8, url, "redirect_uri=http%3A%2F%2Flocalhost%3A8335%2Fauth-code") != null);
+    try testing.expect(std.mem.indexOf(u8, url, "code_challenge_method=S256") != null);
+
+    // what core sent to the token endpoint: the code + the PKCE verifier (never given to the consumer)
+    try testing.expectEqual(@as(usize, 1), FakeIdp.token_calls);
+    const body = FakeIdp.tokenBody();
+    try testing.expect(std.mem.indexOf(u8, body, "code=auth-code-123") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "code_verifier=") != null);
+    try testing.expect(std.mem.indexOf(u8, url, "code_verifier") == null);
+
+    // token is cached -> authenticated
+    try testing.expectEqual(AuthStatus.authenticated, client.authStatus());
+}
+
+test "browserAuthFlow: a forged state is rejected before any token exchange" {
+    var f = try HaiFixture.setUp();
+    defer f.tearDown();
+    FakeAuthorizer.wrong_state = true;
+
+    var client = try HaiClient.init(testing.allocator, &f.cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.StateMismatch, client.browserAuthFlow());
+    try testing.expectEqual(@as(usize, 0), FakeIdp.token_calls);
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+}
+
+test "browserAuthFlow: authorizer errors (timeout, user abort) propagate; nothing is cached" {
+    var f = try HaiFixture.setUp();
+    defer f.tearDown();
+    FakeAuthorizer.fail_with = error.Timeout;
+
+    var client = try HaiClient.init(testing.allocator, &f.cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.Timeout, client.browserAuthFlow());
+    try testing.expectEqual(@as(usize, 0), FakeIdp.token_calls);
+    try testing.expectEqual(AuthStatus.unauthenticated, client.authStatus());
+}
+
+test "browserAuthFlow: without an authorizer the login does not start" {
+    var f = try HaiFixture.setUp();
+    defer f.tearDown();
+    auth.authorizer.setAuthorizer(null);
+
+    var client = try HaiClient.init(testing.allocator, &f.cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.AuthorizerNotConfigured, client.browserAuthFlow());
+    try testing.expectEqual(@as(usize, 0), FakeIdp.token_calls);
+}
+
+test "browserAuthFlow: without a transport the failure is explicit" {
+    var f = try HaiFixture.setUp();
+    defer f.tearDown();
+    transport.setTransport(null);
+
+    var client = try HaiClient.init(testing.allocator, &f.cfg);
+    defer client.deinit();
+
+    try testing.expectError(error.TransportNotConfigured, client.browserAuthFlow());
+    try testing.expectEqual(@as(usize, 0), FakeAuthorizer.calls);
 }

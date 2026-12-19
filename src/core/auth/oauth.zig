@@ -187,7 +187,7 @@ pub const OAuth = struct {
     /// Returns access_token (caller owns and must free)
     ///
     /// Parameters:
-    /// - client: HttpClient or CurlClient instance (anytype)
+    /// - client: HttpClient or transport.Client instance (anytype)
     pub fn exchangeCodeAndCache(
         self: *OAuth,
         client: anytype,
@@ -216,7 +216,7 @@ pub const OAuth = struct {
     /// Returns new access_token (caller owns and must free) or null if refresh not possible
     ///
     /// Parameters:
-    /// - client: HttpClient or CurlClient instance (anytype)
+    /// - client: HttpClient or transport.Client instance (anytype)
     pub fn refreshAndCache(
         self: *OAuth,
         client: anytype,
@@ -339,7 +339,7 @@ fn parseTokenResponse(allocator: Allocator, json_body: []const u8) !TokenRespons
 /// POST to token_endpoint with grant_type=authorization_code
 ///
 /// Parameters:
-/// - client: HttpClient or CurlClient instance (anytype)
+/// - client: HttpClient or transport.Client instance (anytype)
 pub fn exchangeCode(
     allocator: Allocator,
     client: anytype,
@@ -380,7 +380,7 @@ pub fn exchangeCode(
 /// POST to token_endpoint with grant_type=refresh_token
 ///
 /// Parameters:
-/// - client: HttpClient or CurlClient instance (anytype)
+/// - client: HttpClient or transport.Client instance (anytype)
 pub fn refreshToken(
     allocator: Allocator,
     client: anytype,
@@ -419,7 +419,7 @@ pub fn refreshToken(
 /// POST to token_endpoint with grant_type=client_credentials and Basic Auth header
 ///
 /// Parameters:
-/// - client: HttpClient or CurlClient instance (anytype)
+/// - client: HttpClient or transport.Client instance (anytype)
 pub fn fetchClientCredentials(
     allocator: Allocator,
     client: anytype,

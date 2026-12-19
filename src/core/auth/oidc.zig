@@ -202,7 +202,7 @@ pub const OIDC = struct {
     /// Parses and stores config in self.config for current request lifetime
     ///
     /// Parameters:
-    /// - client: HttpClient or CurlClient instance (anytype)
+    /// - client: HttpClient or transport.Client instance (anytype)
     ///
     /// Returns pointer to config (valid until deinit)
     pub fn discover(
