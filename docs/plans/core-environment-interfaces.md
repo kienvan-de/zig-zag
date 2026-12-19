@@ -216,3 +216,20 @@ config POST). Plan and results:
 - [x] docs: `docs/embedding.md` (runtime changes), `AGENTS.md`, `root.zig` header
 
 Not reloaded (still need a restart): server host/port/pool sizes, logging, statistics (wrapper-owned `AppConfig`).
+
+---
+
+## 9. Phase 4 — credentials never reach logs (follow-up)
+
+Found while smoke-testing against the real config: with `logging.level = debug` the HTTP client logged
+the full request URL, and Google AI Studio authenticates with `?key=<api key>` in the URL.
+
+- [x] `src/core/redact.zig`: zero-allocation `{f}` formatters — `redact.url()` masks sensitive query parameters (`key`, `api_key`, `token`, `access_token`, `client_secret`, `signature`, ...; case-insensitive) and the password of `user:password@`; `redact.body()` masks string values of sensitive JSON keys (`access_token`, `refresh_token`, `id_token`, `token`, `device_code`, `client_secret`, `api_key`, ...) in raw text, including truncated/unparseable bodies
+- [x] applied at every log site that prints a URL: `core/client.zig` (14 sites), `transport.zig`, `curl.zig`, `auth_callback.zig`, OAuth endpoints (`auth/oauth.zig`), SAP AI Core, HAI, Copilot
+- [x] applied to token-endpoint response bodies logged on failure: `auth/oauth.zig` and the Copilot token exchange (a token response that fails to parse is still a token response)
+- [x] unit tests (`redact.zig`): the exact Google `?key=` case, case-insensitivity, userinfo, fragments/no query/malformed input, nested/escaped JSON, values equal to key names, truncated bodies, and a test through the real `log` facade that the captured line contains no secret
+- [x] `scripts/check-log-secrets.sh` (+ `zig build check-log-secrets`, part of `zig build test`, `just check-log-secrets`): fails on a log line that prints a URL without `redact.url`, or a token-endpoint body without `redact.body`; `// log-ok` marks a deliberate exception (checked that it catches both cases)
+- [x] e2e with the real binary and debug logging against a local mock Google server: the upstream received the real key (behaviour intact), the log shows `...models?key=***`, zero occurrences of the key in the log
+- [x] docs: `AGENTS.md`
+
+Not changed on purpose: prompts and model output are still logged at debug level (SAP AI Core request payload/response, `Raw request payload` on parse errors) — privacy, not credentials; worth a separate decision.

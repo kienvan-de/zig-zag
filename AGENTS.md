@@ -229,6 +229,7 @@ zig build test         # Core-filesystem guard + unit tests + integration tests
 zig build test-unit    # Unit tests only (core + wrapper)
 zig build test-integration  # Integration tests only
 zig build check-core-fs     # Fail if src/core touches the filesystem
+zig build check-log-secrets # Fail if a log line may leak credentials
 ```
 
 ---
@@ -447,6 +448,7 @@ registers (details and contracts in `docs/embedding.md`):
 - `scripts/check-core-fs.sh` enforces the rule with no exemptions (run by `zig build test` / `just check-core-fs`); `src/no_file_access_test.zig` verifies it at runtime.
 - Need something new from the environment (or something new to persist)? Add an interface in the owning core module and implement it in the wrapper — never add OS access to core.
 - Configuration is read through leases (`config.acquire()` … `lease.release()`), never a bare pointer: `POST /v1/config/data` parses the body (`config.stage`), writes the file, then `commit()`s, so providers/cost controls/rates apply without a restart. Server, logging and statistics sections still need a restart. Details in `docs/embedding.md`.
+- **Logs never contain credentials.** URLs are logged through `redact.url()` (`log.debug("GET {f}", .{redact.url(url)})` masks `?key=`, `?token=`, `user:password@`, ...) and token-endpoint response bodies through `redact.body()`. `scripts/check-log-secrets.sh` (part of `zig build test`) fails on log lines that print a URL or a token response without it; mark a deliberate exception with `// log-ok`. Prompts and model output are still logged at debug level.
 - Kept in core on purpose: `time`, `sync`, `net`, `log` default sink, the provider HTTP client.
 
 ---

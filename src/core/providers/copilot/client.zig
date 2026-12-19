@@ -31,6 +31,7 @@ const openai_common = @import("../openai/types.zig");
 const config_mod = @import("../../config.zig");
 const http_client = @import("../../client.zig");
 const log = @import("../../log.zig");
+const redact = @import("../../redact.zig");
 const auth = @import("../../auth/mod.zig");
 const app_cache = @import("../../cache/app_cache.zig");
 const uri_mod = std.Uri;
@@ -189,7 +190,7 @@ pub const CopilotClient = struct {
             return error.NoCopilotSubscription;
         }
         if (response.status != .ok) {
-            log.err("[Copilot] Token exchange failed: HTTP {} | body: {s}", .{ response.status, response.body });
+            log.err("[Copilot] Token exchange failed: HTTP {} | body: {f}", .{ response.status, redact.body(response.body) });
             return error.TokenExchangeFailed;
         }
 
@@ -206,7 +207,7 @@ pub const CopilotClient = struct {
             response.body,
             .{ .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[Copilot] Failed to parse token response: {} | body: {s}", .{ err, response.body });
+            log.err("[Copilot] Failed to parse token response: {} | body: {f}", .{ err, redact.body(response.body) });
             return error.InvalidTokenResponse;
         };
         defer parsed.deinit();
@@ -541,7 +542,7 @@ pub const CopilotClient = struct {
 
         var url_buf: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "{s}" ++ apiPathFor(Request), .{api_base});
-        log.debug("[Copilot] [SYNC] sendRequest - URL: {s}", .{url});
+        log.debug("[Copilot] [SYNC] sendRequest - URL: {f}", .{redact.url(url)});
 
         var auth_buf: [512]u8 = undefined;
         var uuid_buf: [37]u8 = undefined;
@@ -569,7 +570,7 @@ pub const CopilotClient = struct {
 
         var url_buf: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "{s}" ++ apiPathFor(Request), .{api_base});
-        log.debug("[Copilot] [STREAM] sendStreamingRequest - URL: {s}", .{url});
+        log.debug("[Copilot] [STREAM] sendStreamingRequest - URL: {f}", .{redact.url(url)});
 
         var auth_buf: [512]u8 = undefined;
         var uuid_buf: [37]u8 = undefined;
@@ -626,7 +627,7 @@ pub const CopilotClient = struct {
         // Build URL
         var url_buf: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "{s}/models", .{api_base});
-        log.debug("[Copilot] listModels - URL: {s}", .{url});
+        log.debug("[Copilot] listModels - URL: {f}", .{redact.url(url)});
 
         // Build GET headers (8, no Content-Type)
         var auth_buf: [512]u8 = undefined;
@@ -644,7 +645,7 @@ pub const CopilotClient = struct {
         log.debug("[Copilot] listModels - response status: {}, body length: {d}", .{ response.status, response.body.len });
 
         if (response.status != .ok) {
-            log.err("[Copilot] listModels failed: HTTP {} | body: {s}", .{ response.status, response.body });
+            log.err("[Copilot] listModels failed: HTTP {} | body: {f}", .{ response.status, redact.body(response.body) });
             return error.RequestFailed;
         }
 
@@ -660,7 +661,7 @@ pub const CopilotClient = struct {
             response.body,
             .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[Copilot] Failed to parse models response: {} | body: {s}", .{ err, response.body });
+            log.err("[Copilot] Failed to parse models response: {} | body: {f}", .{ err, redact.body(response.body) });
             return error.InvalidResponse;
         };
 

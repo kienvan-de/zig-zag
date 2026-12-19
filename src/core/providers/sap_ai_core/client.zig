@@ -18,6 +18,7 @@ const config_mod = @import("../../config.zig");
 const http_client = @import("../../client.zig");
 const auth = @import("../../auth/mod.zig");
 const log = @import("../../log.zig");
+const redact = @import("../../redact.zig");
 const app_cache = @import("../../cache/app_cache.zig");
 const client_headers = @import("../client_headers.zig");
 
@@ -278,7 +279,7 @@ pub const SapAiCoreClient = struct {
         log.debug("[SAP] [SYNC] Response: status={} body={s}", .{ response.status, response.body });
 
         if (response.status != .ok) {
-            log.err("[SAP] [SYNC] Request failed. Status: {} | URL: {s} | Request: {s} | Response: {s}", .{ response.status, url, request_body.items, response.body });
+            log.err("[SAP] [SYNC] Request failed. Status: {} | URL: {f} | Request: {s} | Response: {s}", .{ response.status, redact.url(url), request_body.items, response.body });
             const parsed_err = std.json.parseFromSlice(
                 SapAiCore.ErrorResponse,
                 self.allocator,
@@ -346,7 +347,7 @@ pub const SapAiCoreClient = struct {
         // Build URL
         var url_buffer: [512]u8 = undefined;
         const url = try self.buildApiUrl(&url_buffer);
-        log.debug("[SAP] [STREAM] Request URL: {s}", .{url});
+        log.debug("[SAP] [STREAM] Request URL: {f}", .{redact.url(url)});
 
         // Log request payload for debugging
         var request_body = std.ArrayList(u8).empty;

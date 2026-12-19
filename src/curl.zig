@@ -102,7 +102,7 @@ fn run(allocator: Allocator, curl_path: []const u8, req: transport.Request) Curl
     // Add URL last
     args.append(allocator, req.url) catch return error.OutOfMemory;
 
-    log.debug("curl: {s} {s}", .{ req.method, req.url });
+    log.debug("curl: {s} {f}", .{ req.method, core.redact.url(req.url) });
 
     // Execute curl
     const io = time.io();

@@ -15,6 +15,7 @@
 const std = @import("std");
 const time = @import("time.zig");
 const log = @import("log.zig");
+const redact = @import("redact.zig");
 
 /// Allocate a decompression buffer sized for the given content encoding.
 /// Returns an empty slice for identity (no compression).
@@ -248,7 +249,7 @@ pub const HttpClient = struct {
     ) !HttpResponse {
         const uri = try std.Uri.parse(url);
 
-        log.debug("HTTP GET: {s}", .{url});
+        log.debug("HTTP GET: {f}", .{redact.url(url)});
 
         const req_headers: std.http.Client.Request.Headers = if (options.accept_encoding) |enc|
             .{ .accept_encoding = .{ .override = enc } }
@@ -259,7 +260,7 @@ pub const HttpClient = struct {
             .extra_headers = extra_headers,
             .headers = req_headers,
         }) catch |err| {
-            log.err("HTTP GET request creation failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP GET request creation failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         defer req.deinit();
@@ -267,14 +268,14 @@ pub const HttpClient = struct {
 
         log.debug("HTTP GET: sending request...", .{});
         req.sendBodiless() catch |err| {
-            log.err("HTTP GET sendBodiless failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP GET sendBodiless failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         log.debug("HTTP GET: request sent, waiting for response...", .{});
 
         const redirect_buffer: [0]u8 = undefined;
         var response = req.receiveHead(&redirect_buffer) catch |err| {
-            log.err("HTTP GET receiveHead failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP GET receiveHead failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         log.debug("HTTP GET: response received, status: {}", .{response.head.status});
@@ -332,7 +333,7 @@ pub const HttpClient = struct {
     ) !HttpResponse {
         const uri = try std.Uri.parse(url);
 
-        log.debug("HTTP POST: {s}", .{url});
+        log.debug("HTTP POST: {f}", .{redact.url(url)});
 
         const req_headers: std.http.Client.Request.Headers = if (options.accept_encoding) |enc|
             .{ .accept_encoding = .{ .override = enc } }
@@ -343,7 +344,7 @@ pub const HttpClient = struct {
             .extra_headers = extra_headers,
             .headers = req_headers,
         }) catch |err| {
-            log.err("HTTP POST request creation failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST request creation failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         defer req.deinit();
@@ -354,20 +355,20 @@ pub const HttpClient = struct {
         var buf: [4096]u8 = undefined;
         log.debug("HTTP POST: sending body ({d} bytes)...", .{request_body.len});
         var body_writer = req.sendBodyUnflushed(&buf) catch |err| {
-            log.err("HTTP POST sendBodyUnflushed failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST sendBodyUnflushed failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         body_writer.writer.writeAll(request_body) catch |err| {
-            log.err("HTTP POST writeAll failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST writeAll failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         body_writer.end() catch |err| {
-            log.err("HTTP POST body_writer.end() failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST body_writer.end() failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         const flush_conn = req.connection orelse return error.UpstreamError;
         flush_conn.flush() catch |err| {
-            log.err("HTTP POST flush failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST flush failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         log.debug("HTTP POST: body sent, waiting for response...", .{});
@@ -375,7 +376,7 @@ pub const HttpClient = struct {
         // Wait for response
         const redirect_buffer: [0]u8 = undefined;
         var response = req.receiveHead(&redirect_buffer) catch |err| {
-            log.err("HTTP POST receiveHead failed: {} for URL: {s}", .{ err, url });
+            log.err("HTTP POST receiveHead failed: {} for URL: {f}", .{ err, redact.url(url) });
             return err;
         };
         log.debug("HTTP POST: response received, status: {}", .{response.head.status});
@@ -468,7 +469,7 @@ pub const HttpClient = struct {
         log.debug("[HTTP] postJson response: status={} body={s}", .{ response.head.status, response_body });
 
         if (response.head.status != .ok) {
-            log.err("[HTTP] postJson non-200 | Status: {} | URL: {s}", .{ response.head.status, url });
+            log.err("[HTTP] postJson non-200 | Status: {} | URL: {f}", .{ response.head.status, redact.url(url) });
             log.err("[HTTP] postJson non-200 | Request body: {s}", .{request_body.items});
             log.err("[HTTP] postJson non-200 | Response body: {s}", .{response_body});
         }
@@ -529,7 +530,7 @@ pub const HttpClient = struct {
         defer self.allocator.free(response_body);
 
         if (response.head.status != .ok) {
-            log.err("[HTTP] postJsonResult non-200 | Status: {} | URL: {s}", .{ response.head.status, url });
+            log.err("[HTTP] postJsonResult non-200 | Status: {} | URL: {f}", .{ response.head.status, redact.url(url) });
             log.err("[HTTP] postJsonResult non-200 | Request body: {s}", .{request_body.items});
             log.err("[HTTP] postJsonResult non-200 | Response body: {s}", .{response_body});
             const parsed_err = std.json.parseFromSlice(
@@ -622,7 +623,7 @@ pub const HttpClient = struct {
         // request directly and destroy the slot.
         if (result.response.head.status != .ok) {
             const status = result.response.head.status;
-            log.err("HTTP POST streaming failed | Status: {} | URL: {s}", .{ status, url });
+            log.err("HTTP POST streaming failed | Status: {} | URL: {f}", .{ status, redact.url(url) });
             log.err("HTTP POST streaming failed | Request body: {s}", .{request_body.items});
             // Decompress the error body per Content-Encoding (providers such as
             // OpenRouter gzip their error responses). Reading it raw would fail to

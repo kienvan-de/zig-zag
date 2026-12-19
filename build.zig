@@ -167,9 +167,15 @@ pub fn build(b: *std.Build) void {
     const check_core_fs_step = b.step("check-core-fs", "Fail if src/core touches the filesystem");
     check_core_fs_step.dependOn(&check_core_fs.step);
 
-    // `zig build test` runs the guard and unit tests first, then the integration suite.
+    // Guard: credentials never reach log lines (URLs and token responses are redacted)
+    const check_log_secrets = b.addSystemCommand(&.{ "sh", "scripts/check-log-secrets.sh" });
+    const check_log_secrets_step = b.step("check-log-secrets", "Fail if a log line may leak credentials");
+    check_log_secrets_step.dependOn(&check_log_secrets.step);
+
+    // `zig build test` runs the guards and unit tests first, then the integration suite.
     const test_step = b.step("test", "Run unit tests and the full integration suite");
     test_step.dependOn(check_core_fs_step);
+    test_step.dependOn(check_log_secrets_step);
     test_step.dependOn(unit_step);
     test_step.dependOn(run_integration_step);
 

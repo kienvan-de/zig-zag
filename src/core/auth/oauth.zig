@@ -64,6 +64,7 @@ const time = @import("../time.zig");
 const Allocator = std.mem.Allocator;
 const token_cache = @import("../cache/token_cache.zig");
 const log = @import("../log.zig");
+const redact = @import("../redact.zig");
 
 // ============================================================================
 // Types
@@ -345,7 +346,7 @@ pub fn exchangeCode(
     client: anytype,
     params: ExchangeCodeParams,
 ) !TokenResponse {
-    log.info("Exchanging authorization code for tokens at {s}", .{params.token_endpoint});
+    log.info("Exchanging authorization code for tokens at {f}", .{redact.url(params.token_endpoint)});
 
     // Build form body
     const body = try buildFormBody(allocator, .{
@@ -368,7 +369,7 @@ pub fn exchangeCode(
     defer response.deinit();
 
     if (response.status != .ok) {
-        log.err("Token exchange failed: HTTP {} - {s}", .{ response.status, response.body });
+        log.err("Token exchange failed: HTTP {} - {f}", .{ response.status, redact.body(response.body) });
         return error.TokenExchangeFailed;
     }
 
@@ -386,7 +387,7 @@ pub fn refreshToken(
     client: anytype,
     params: RefreshTokenParams,
 ) !TokenResponse {
-    log.info("Refreshing access token at {s}", .{params.token_endpoint});
+    log.info("Refreshing access token at {f}", .{redact.url(params.token_endpoint)});
 
     // Build form body
     const body = try buildFormBody(allocator, .{
@@ -407,7 +408,7 @@ pub fn refreshToken(
     defer response.deinit();
 
     if (response.status != .ok) {
-        log.err("Token refresh failed: HTTP {} - {s}", .{ response.status, response.body });
+        log.err("Token refresh failed: HTTP {} - {f}", .{ response.status, redact.body(response.body) });
         return error.TokenRefreshFailed;
     }
 
@@ -425,7 +426,7 @@ pub fn fetchClientCredentials(
     client: anytype,
     params: ClientCredentialsParams,
 ) !TokenResponse {
-    log.info("Fetching token via client_credentials at {s}", .{params.token_endpoint});
+    log.info("Fetching token via client_credentials at {f}", .{redact.url(params.token_endpoint)});
 
     // Build Basic Auth header (client_id:client_secret base64 encoded)
     var credentials_buffer: [1024]u8 = undefined;
@@ -459,7 +460,7 @@ pub fn fetchClientCredentials(
     defer response.deinit();
 
     if (response.status != .ok) {
-        log.err("Client credentials token request failed: HTTP {} - {s}", .{ response.status, response.body });
+        log.err("Client credentials token request failed: HTTP {} - {f}", .{ response.status, redact.body(response.body) });
         return error.ClientCredentialsFailed;
     }
 
@@ -506,7 +507,7 @@ pub fn requestDeviceCode(
     client: anytype,
     params: DeviceFlowParams,
 ) !DeviceCodeResponse {
-    log.info("Requesting device code from {s}", .{params.device_code_url});
+    log.info("Requesting device code from {f}", .{redact.url(params.device_code_url)});
 
     const body = try buildFormBody(allocator, .{
         .client_id = params.client_id,
@@ -525,7 +526,7 @@ pub fn requestDeviceCode(
     defer response.deinit();
 
     if (response.status != .ok) {
-        log.err("Device code request failed: HTTP {} - {s}", .{ response.status, response.body });
+        log.err("Device code request failed: HTTP {} - {f}", .{ response.status, redact.body(response.body) });
         return error.DeviceCodeRequestFailed;
     }
 
@@ -541,7 +542,7 @@ pub fn requestDeviceCode(
         response.body,
         .{ .ignore_unknown_fields = true },
     ) catch |err| {
-        log.err("Failed to parse device code response: {} | body: {s}", .{ err, response.body });
+        log.err("Failed to parse device code response: {} | body: {f}", .{ err, redact.body(response.body) });
         return error.InvalidDeviceCodeResponse;
     };
     defer parsed.deinit();
@@ -567,7 +568,7 @@ pub fn pollDeviceToken(
     initial_interval: i64,
     expires_in: i64,
 ) !TokenResponse {
-    log.info("Polling for device token at {s}", .{params.token_url});
+    log.info("Polling for device token at {f}", .{redact.url(params.token_url)});
 
     var interval: u64 = @intCast(@max(initial_interval, 5));
     const deadline = time.timestamp() + expires_in;
@@ -633,7 +634,7 @@ pub fn pollDeviceToken(
             }
         } else |_| {}
 
-        log.err("Device flow: unexpected response: {s}", .{response.body});
+        log.err("Device flow: unexpected response: {f}", .{redact.body(response.body)});
         return error.InvalidTokenResponse;
     }
 

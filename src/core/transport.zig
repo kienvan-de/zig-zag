@@ -31,6 +31,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const log = @import("log.zig");
+const redact = @import("redact.zig");
 
 /// Transport errors — defined in errors.zig
 pub const TransportError = @import("errors.zig").TransportError;
@@ -146,7 +147,7 @@ pub const Client = struct {
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.err("transport: {s} {s} failed: {}", .{ method, url, err });
+                log.err("transport: {s} {f} failed: {}", .{ method, redact.url(url), err });
                 return error.TransportFailed;
             },
         };

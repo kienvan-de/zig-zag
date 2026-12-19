@@ -222,7 +222,7 @@ fn pollReadable(handle: std.posix.fd_t, timeout_ms: i32) !bool {
 
 /// Open URL in default browser using the platform-appropriate command.
 pub fn openBrowser(url: []const u8) !void {
-    log.info("Opening browser: {s}", .{url});
+    log.info("Opening browser: {f}", .{core.redact.url(url)});
 
     const argv: []const []const u8 = switch (builtin.os.tag) {
         .macos => &.{ "open", url },

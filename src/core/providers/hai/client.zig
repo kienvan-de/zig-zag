@@ -47,6 +47,7 @@ const config_mod = @import("../../config.zig");
 const http_client = @import("../../client.zig");
 const transport = @import("../../transport.zig");
 const log = @import("../../log.zig");
+const redact = @import("../../redact.zig");
 const auth = @import("../../auth/mod.zig");
 const app_cache = @import("../../cache/app_cache.zig");
 const model_router = @import("../model_router.zig");
@@ -249,7 +250,7 @@ pub const HaiClient = struct {
         log.debug("HAI: tryRefreshToken - OIDC discovery successful", .{});
 
         const oidc_config = self.oidc.config orelse return error.OIDCNotDiscovered;
-        log.debug("HAI: tryRefreshToken - token_endpoint: {s}", .{oidc_config.token_endpoint});
+        log.debug("HAI: tryRefreshToken - token_endpoint: {f}", .{redact.url(oidc_config.token_endpoint)});
 
         // Try to refresh using oauth member (via the transport, for TLS compatibility)
         log.debug("HAI: tryRefreshToken - attempting token refresh...", .{});
@@ -382,7 +383,7 @@ pub const HaiClient = struct {
         // Build URL
         var url_buffer: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, self.models_path });
-        log.debug("[HAI] listModels - URL: {s}", .{url});
+        log.debug("[HAI] listModels - URL: {f}", .{redact.url(url)});
 
         // Build headers
         var auth_buffer: [4096]u8 = undefined;
@@ -446,7 +447,7 @@ pub const HaiClient = struct {
 
         var url_buffer: [1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, resolved_path });
-        log.debug("[HAI] [SYNC] " ++ label ++ " - URL: {s}", .{url});
+        log.debug("[HAI] [SYNC] " ++ label ++ " - URL: {f}", .{redact.url(url)});
 
         var auth_buffer: [4096]u8 = undefined;
         var headers_buf: [3]std.http.Header = undefined;
@@ -481,7 +482,7 @@ pub const HaiClient = struct {
 
         var url_buffer: [1024]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "{s}{s}", .{ self.api_url, resolved_path });
-        log.debug("[HAI] [STREAM] " ++ label ++ " - URL: {s}", .{url});
+        log.debug("[HAI] [STREAM] " ++ label ++ " - URL: {f}", .{redact.url(url)});
 
         var auth_buffer: [4096]u8 = undefined;
         var headers_buf: [3]std.http.Header = undefined;

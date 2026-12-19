@@ -71,6 +71,9 @@ pub const config = @import("config.zig");
 /// Centralized error types and error response builder.
 pub const errors = @import("errors.zig");
 
+/// Redaction of credentials in log output (URLs, response bodies).
+pub const redact = @import("redact.zig");
+
 /// Logging facade — pluggable sink, stack-buffer formatting, stderr default.
 pub const log = @import("log.zig");
 
@@ -149,6 +152,7 @@ test {
     _ = @import("auth/pkce.zig");
     _ = @import("config.zig");
     _ = @import("log.zig");
+    _ = @import("redact.zig");
     _ = @import("providers/constraints.zig");
     _ = @import("providers/hai/client.zig");
     _ = @import("providers/copilot/client.zig");

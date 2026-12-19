@@ -58,6 +58,10 @@ test-integration:
 check-core-fs:
     ./scripts/check-core-fs.sh
 
+# Fail if a log line may leak credentials (URLs / token responses must be redacted)
+check-log-secrets:
+    ./scripts/check-log-secrets.sh
+
 # === macOS App ===
 
 # Build macOS app (debug)
