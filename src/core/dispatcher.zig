@@ -21,8 +21,9 @@
 //!                     `run` function supplied as a comptime parameter.
 //!   completeOutcome — same, but also reports the effective model and attempt count
 //!
-//!   listModels — fetch the model catalogue from all configured providers
-//!   freeModels — free the slice returned by listModels
+//!   listModels         — fetch the model catalogue from all configured providers
+//!   listProviderModels — fetch the models of ONE provider; returns the real result or error
+//!   freeModels         — free the slice returned by either of the above
 
 const std = @import("std");
 const time = @import("time.zig");
@@ -362,7 +363,29 @@ pub fn listModels(allocator: std.mem.Allocator) ![]openai_common.Model {
     return sorted;
 }
 
-/// Free a model slice previously returned by `listModels`.
+/// Models of one configured provider, `provider/model`-prefixed exactly as
+/// `listModels` returns them (same transformer, same ids). No routing-group
+/// entries. The slice is caller-owned; free it with `freeModels`.
+///
+/// Unlike `listModels` this does not swallow failures:
+///   - returns `null` when the provider kind has no model listing;
+///   - `error.ProviderNotConfigured` when `provider_name` is not in the current config;
+///   - otherwise the error the client produced, unchanged (`AuthRequired`,
+///     connection failure, timeout, upstream status, ...). The `AuthRequired`
+///     re-auth retry of the aggregate path applies here too.
+///
+/// Holds a config lease for the duration of the call, so a concurrent
+/// `config.commit` cannot free the provider config underneath it.
+pub fn listProviderModels(allocator: std.mem.Allocator, provider_name: []const u8) !?[]openai_common.Model {
+    const config_lease = config_mod.acquire();
+    defer config_lease.release();
+    const cfg = config_lease.config();
+
+    const provider_config = cfg.providers.getPtr(provider_name) orelse return error.ProviderNotConfigured;
+    return fetchModelsForProvider(allocator, provider_name, provider_config);
+}
+
+/// Free a model slice previously returned by `listModels` or `listProviderModels`.
 pub fn freeModels(allocator: std.mem.Allocator, models: []openai_common.Model) void {
     for (models) |m| {
         allocator.free(m.id);
@@ -682,4 +705,24 @@ test "exhausting all alternatives returns the upstream error" {
         completeOutcome(Stub.run, &out, &err_out, testing.allocator, Request{ .model = "alias" }),
     );
     try testing.expectEqual(@as(u32, 3), Stub.calls); // main + 2 alternatives
+}
+
+test "listProviderModels reports an unconfigured provider as an error" {
+    var f: Fixture = undefined;
+    try f.setUp();
+    defer f.tearDown();
+
+    try testing.expectError(error.ProviderNotConfigured, listProviderModels(testing.allocator, "nope"));
+}
+
+test "listProviderModels returns null for a provider kind without model listing" {
+    var cfg = try test_support.parseConfig(testing.allocator,
+        \\{"providers":{"custom-thing":{}}}
+    );
+    defer cfg.deinit();
+    config_mod.set(&cfg);
+    defer config_mod.clear();
+
+    const models = try listProviderModels(testing.allocator, "custom-thing");
+    try testing.expect(models == null);
 }

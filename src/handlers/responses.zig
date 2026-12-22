@@ -43,7 +43,8 @@ pub fn handle(
         .{ .ignore_unknown_fields = true },
     ) catch |err| {
         log.err("JSON parse error: {}", .{err});
-        log.err("Raw request payload:\n{s}", .{body});
+        log.err("Raw request payload: <{d} bytes>", .{body.len});
+        log.debug("Raw request payload:\n{s}", .{body});
         const error_json = try errors.createErrorResponse(
             allocator,
             "Invalid JSON in request body",

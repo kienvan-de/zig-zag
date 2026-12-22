@@ -470,8 +470,9 @@ pub const HttpClient = struct {
 
         if (response.head.status != .ok) {
             log.err("[HTTP] postJson non-200 | Status: {} | URL: {f}", .{ response.head.status, redact.url(url) });
-            log.err("[HTTP] postJson non-200 | Request body: {s}", .{request_body.items});
-            log.err("[HTTP] postJson non-200 | Response body: {s}", .{response_body});
+            // Bodies carry user prompts: only sizes at err level, content at debug.
+            log.err("[HTTP] postJson non-200 | Request body: <{d} bytes> | Response body: <{d} bytes>", .{ request_body.items.len, response_body.len });
+            log.debug("[HTTP] postJson non-200 | Request body: {s}", .{request_body.items});
         }
 
         // Parse response JSON
@@ -481,7 +482,7 @@ pub const HttpClient = struct {
             response_body,
             .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[HTTP] Failed to parse response: {} | body: {s}", .{ err, response_body });
+            log.err("[HTTP] Failed to parse response: {} | body: <{d} bytes>", .{ err, response_body.len });
             return err;
         };
     }
@@ -531,15 +532,16 @@ pub const HttpClient = struct {
 
         if (response.head.status != .ok) {
             log.err("[HTTP] postJsonResult non-200 | Status: {} | URL: {f}", .{ response.head.status, redact.url(url) });
-            log.err("[HTTP] postJsonResult non-200 | Request body: {s}", .{request_body.items});
-            log.err("[HTTP] postJsonResult non-200 | Response body: {s}", .{response_body});
+            log.err("[HTTP] postJsonResult non-200 | Request body: <{d} bytes> | Response body: <{d} bytes>", .{ request_body.items.len, response_body.len });
+            log.debug("[HTTP] postJsonResult non-200 | Request body: {s}", .{request_body.items});
+            log.debug("[HTTP] postJsonResult non-200 | Response body: {s}", .{response_body});
             const parsed_err = std.json.parseFromSlice(
                 E,
                 self.allocator,
                 response_body,
                 .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
             ) catch |err| {
-                log.err("[HTTP] Failed to parse error response: {} | body: {s}", .{ err, response_body });
+                log.err("[HTTP] Failed to parse error response: {} | body: <{d} bytes>", .{ err, response_body.len });
                 return error.HttpRequestFailed;
             };
             return .{ .err = .{ .status = response.head.status, .body = parsed_err } };
@@ -553,7 +555,7 @@ pub const HttpClient = struct {
             response_body,
             .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[HTTP] Failed to parse response: {} | body: {s}", .{ err, response_body });
+            log.err("[HTTP] Failed to parse response: {} | body: <{d} bytes>", .{ err, response_body.len });
             return err;
         };
         return .{ .ok = parsed_ok };
@@ -624,7 +626,8 @@ pub const HttpClient = struct {
         if (result.response.head.status != .ok) {
             const status = result.response.head.status;
             log.err("HTTP POST streaming failed | Status: {} | URL: {f}", .{ status, redact.url(url) });
-            log.err("HTTP POST streaming failed | Request body: {s}", .{request_body.items});
+            log.err("HTTP POST streaming failed | Request body: <{d} bytes>", .{request_body.items.len});
+            log.debug("HTTP POST streaming failed | Request body: {s}", .{request_body.items});
             // Decompress the error body per Content-Encoding (providers such as
             // OpenRouter gzip their error responses). Reading it raw would fail to
             // parse and collapse a real 403/429/etc. into HttpRequestFailed with an
@@ -640,7 +643,8 @@ pub const HttpClient = struct {
             result_owned = true; // errdefer disarmed; `result` is gone.
             if (err_body) |b| {
                 defer self.allocator.free(b);
-                log.err("HTTP POST streaming failed | Response body: {s}", .{b});
+                log.err("HTTP POST streaming failed | Response body: <{d} bytes>", .{b.len});
+                log.debug("HTTP POST streaming failed | Response body: {s}", .{b});
                 const parsed_err = std.json.parseFromSlice(
                     E,
                     self.allocator,
@@ -666,3 +670,125 @@ pub const HttpClient = struct {
         self.allocator.destroy(result);
     }
 };
+
+// ============================================================================
+// Tests — user content must not reach a log line at info level or above
+// ============================================================================
+
+const LogCapture = struct {
+    var buf: [128 * 1024]u8 = undefined;
+    var len: usize = 0;
+    // std.log.Level orders most severe first (err=0 ... debug=3): lines less
+    // severe than `keep_up_to` are dropped.
+    var keep_up_to: std.log.Level = .info;
+
+    fn sink(level: std.log.Level, msg: []const u8) void {
+        if (@intFromEnum(level) > @intFromEnum(keep_up_to)) return;
+        const n = @min(msg.len, buf.len - len);
+        @memcpy(buf[len..][0..n], msg[0..n]);
+        len += n;
+    }
+
+    fn text() []const u8 {
+        return buf[0..len];
+    }
+};
+
+var served = std.atomic.Value(usize).init(0);
+
+/// Answers `count` requests with `429` and an error body that echoes `marker`,
+/// the way providers quote parts of the prompt in their error messages.
+fn serveRateLimited(server: *@import("net.zig").TcpServer, count: usize, marker: []const u8) void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const conn = server.accept() catch return;
+        defer {
+            conn.close();
+            _ = served.fetchAdd(1, .seq_cst);
+        }
+
+        var req: [8192]u8 = undefined;
+        var total: usize = 0;
+        while (total < req.len) {
+            const n = conn.read(req[total..]) catch break;
+            if (n == 0) break;
+            total += n;
+            const head_end = std.mem.indexOf(u8, req[0..total], "\r\n\r\n") orelse continue;
+            const cl_key = "Content-Length: ";
+            const cl_at = std.ascii.findIgnoreCase(req[0..head_end], cl_key) orelse break;
+            const cl_end = std.mem.indexOfScalarPos(u8, req[0..head_end], cl_at, '\r') orelse head_end;
+            const body_len = std.fmt.parseInt(usize, req[cl_at + cl_key.len .. cl_end], 10) catch break;
+            if (total >= head_end + 4 + body_len) break;
+        }
+
+        var body_buf: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"rate limited near {s}\"}}}}", .{marker}) catch return;
+        var head_buf: [256]u8 = undefined;
+        const head = std.fmt.bufPrint(
+            &head_buf,
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{body.len},
+        ) catch return;
+        conn.writeAll(head) catch return;
+        conn.writeAll(body) catch return;
+    }
+}
+
+test "a failing upstream call never writes prompt text to the log at info level or above" {
+    const net = @import("net.zig");
+    const allocator = std.testing.allocator;
+    const port: u16 = 18352;
+    const Body = struct { @"error": ?struct { message: ?[]const u8 = null } = null };
+    const prompt_marker = "PROMPT-MARKER-7f3a91";
+    const reply_marker = "REPLY-MARKER-c40d52";
+
+    var server = try net.TcpServer.listen("127.0.0.1", port, .{});
+    defer server.deinit();
+    const expected_requests: usize = 2;
+    served.store(0, .seq_cst);
+    const t = try std.Thread.spawn(.{}, serveRateLimited, .{ &server, expected_requests, @as([]const u8, reply_marker) });
+    defer {
+        // If the test failed early the server thread still waits in accept():
+        // feed it throw-away connections so join() cannot hang.
+        var nudge = HttpClient.init(std.heap.page_allocator);
+        defer nudge.deinit();
+        var attempts: usize = 0;
+        while (served.load(.seq_cst) < expected_requests and attempts < 10) : (attempts += 1) {
+            var r = nudge.getJson("http://127.0.0.1:18352/", &.{}) catch continue;
+            r.deinit();
+        }
+        t.join();
+    }
+
+    LogCapture.len = 0;
+    LogCapture.keep_up_to = .info;
+    log.setLevelSink(&LogCapture.sink);
+    log.setLevel(.debug); // everything is produced; the capture filters by severity
+    defer {
+        log.resetSink();
+        log.setLevel(.info);
+    }
+
+    const request = .{ .model = "m", .messages = .{.{ .role = "user", .content = prompt_marker }} };
+    const url = "http://127.0.0.1:18352/v1/chat/completions";
+
+    var http = HttpClient.init(allocator);
+    defer http.deinit();
+
+    // postJsonResult
+    const res = try http.postJsonResult(Body, Body, url, &.{}, request);
+    res.deinit();
+
+    // postStreamingResult
+    const start = try http.postStreamingResult(SSEIterator, Body, url, &.{}, request);
+    switch (start) {
+        .ok => |r| http.freeStreamingResult(SSEIterator, r),
+        .err => |e| e.body.deinit(),
+    }
+
+    const logged = LogCapture.text();
+    try std.testing.expect(std.mem.indexOf(u8, logged, "non-200") != null or std.mem.indexOf(u8, logged, "streaming failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, prompt_marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, reply_marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "<") != null); // sizes are still reported
+}

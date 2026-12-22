@@ -401,7 +401,8 @@ pub const HaiClient = struct {
 
         // Check status code
         if (response.status != .ok) {
-            log.err("[HAI] listModels failed: HTTP {} | body: {s}", .{ response.status, response.body });
+            log.err("[HAI] listModels failed: HTTP {} | body: <{d} bytes>", .{ response.status, response.body.len });
+            log.debug("[HAI] listModels failed body: {s}", .{response.body});
             return error.RequestFailed;
         }
 
@@ -417,7 +418,7 @@ pub const HaiClient = struct {
             response.body,
             .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[HAI] Failed to parse models response: {} | body: {s}", .{ err, response.body });
+            log.err("[HAI] Failed to parse models response: {} | body: <{d} bytes>", .{ err, response.body.len });
             return error.InvalidResponse;
         };
     }

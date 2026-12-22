@@ -279,14 +279,14 @@ pub const SapAiCoreClient = struct {
         log.debug("[SAP] [SYNC] Response: status={} body={s}", .{ response.status, response.body });
 
         if (response.status != .ok) {
-            log.err("[SAP] [SYNC] Request failed. Status: {} | URL: {f} | Request: {s} | Response: {s}", .{ response.status, redact.url(url), request_body.items, response.body });
+            log.err("[SAP] [SYNC] Request failed. Status: {} | URL: {f} | Request: <{d} bytes> | Response: <{d} bytes>", .{ response.status, redact.url(url), request_body.items.len, response.body.len });
             const parsed_err = std.json.parseFromSlice(
                 SapAiCore.ErrorResponse,
                 self.allocator,
                 response.body,
                 .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
             ) catch |err| {
-                log.err("[SAP] [SYNC] Failed to parse error response: {} | body: {s}", .{ err, response.body });
+                log.err("[SAP] [SYNC] Failed to parse error response: {} | body: <{d} bytes>", .{ err, response.body.len });
                 return self.handleErrorResponse(response.status);
             };
             return .{ .err = .{ .status = response.status, .body = parsed_err } };
@@ -299,7 +299,7 @@ pub const SapAiCoreClient = struct {
             response.body,
             .{ .allocate = .alloc_always, .ignore_unknown_fields = true },
         ) catch |err| {
-            log.err("[SAP] [SYNC] Failed to parse response: {} | Body: {s}", .{ err, response.body });
+            log.err("[SAP] [SYNC] Failed to parse response: {} | Body: <{d} bytes>", .{ err, response.body.len });
             return error.InvalidResponse;
         };
         return .{ .ok = parsed_ok };

@@ -109,6 +109,34 @@ core.log.setLevel(.info);
 
 `setSink` (message only) still works; the two are mutually exclusive.
 
+### What core logs — and where user content can appear
+
+Prompts, tool results and model output are user data. Core never writes them at `info` or above:
+a failed upstream call logs the status, the redacted URL and the *sizes* of the request and
+response bodies (`Request body: <1834 bytes>`), plus the provider's error message. A test in
+`src/core/client.zig` fails if a request or response body marker reaches a line at `info` or above.
+
+**`debug` level may contain user content** (full request/response bodies, request payloads). Do not
+persist or ship debug logs of a production session; `setLevel(.info)` (the default) is sufficient.
+Credentials are masked separately (`redact.url` / `redact.body`) at every level.
+
+## Listing models of one provider ("Test connection")
+
+`core.dispatcher.listModels` merges every provider and swallows failures. To check a single
+provider and get the real outcome:
+
+```zig
+const models = core.dispatcher.listProviderModels(allocator, "openai") catch |err| switch (err) {
+    error.ProviderNotConfigured => ..., // name not in the current config
+    else => ...,                        // AuthRequired, connect failure, timeout, upstream status, ...
+};
+// null  -> this provider kind has no model listing
+// slice -> `provider/model` ids, free with core.dispatcher.freeModels
+```
+
+Errors are the ones the client produced, unchanged. It holds a config lease and retries once after
+an automatic re-auth on `AuthRequired`, like the aggregate path.
+
 ## Which model served a request?
 
 `core.dispatcher.completeOutcome` behaves like `complete` and also returns
